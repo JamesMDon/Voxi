@@ -115,6 +115,17 @@ mod tests {
     }
 
     #[test]
+    fn old_preferences_preserve_voice_speed_and_filters_with_default_hotkeys() {
+        for suffix in ["", "hotkeys=unknown\n"] {
+            let settings = parse(&format!("voice=Guy\nspeed=5\nfilters=7\n{suffix}"));
+            assert_eq!(settings.voice_name.as_deref(), Some("Guy"));
+            assert_eq!(settings.speed, 5);
+            assert_eq!(settings.filters.mask(), 7);
+            assert_eq!(settings.hotkeys, Modifier::Alt);
+        }
+    }
+
+    #[test]
     fn settings_round_trip_voice_speed_custom_filters_and_hotkeys() {
         let settings = AppSettings {
             voice_name: Some("Microsoft Eva".to_owned()),

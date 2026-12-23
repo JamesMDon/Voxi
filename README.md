@@ -2,102 +2,63 @@
 
 <img src="assets/voxi-readme.svg" alt="Voxi icon" width="96" height="96">
 
-Lightweight Windows text-to-speech tray app using SAPI, with an optional private offline Narrator voice backend.
+Copy text & press `Alt+1` to hear it. Press again to stop. Voxi runs in the Windows tray & reads locally with Microsoft Guy or Eva.
 
-## Features
+## Install or upgrade
 
-- Read clipboard text aloud via hotkey
-- Cycle between Microsoft Guy and Microsoft Eva
-- Prewarmed Microsoft Guy natural voice at native SAPI rate 10
-- Adjustable speech speed
-- Built-in pronunciation dictionary for URLs, acronyms, emojis
-- Read Markdown content & link labels without formatting noise
-- Decode HTML entities & expand numeric multiplication and common math symbols
-- Preserve punctuation & following text when shortening URLs
-- Text filters: All, None or per-category control from the tray menu
-- Your own pronunciations in a plain text file, applied on the next reading
-- Hotkey presets: Alt, Ctrl+Alt or Ctrl+Shift with 1-4
-- Optional start with Windows
-- Remembers voice, speed, text filters & hotkeys between runs
-- Queue 2 seconds of silent audio after speech to help with Bluetooth end clipping
-- Idle and speaking tray states with embedded white line icons
-- Compact native menu with transparent colored line icons
-- Single-instance protection and automatic tray recovery after Explorer restarts
+1. Download the Windows x64 ZIP & its `.sha256` file from [Releases](https://github.com/JamesMDon/Voxi/releases/latest).
+2. Compare the checksum with `Get-FileHash .\voxi-*-windows-x64.zip -Algorithm SHA256` before extracting.
+3. Extract to a permanent folder & run `Voxi.exe`. To upgrade, exit Voxi first & replace the package files in the same folder. Keep `runtime\natural` if you have Guy installed.
 
-## Hotkeys
-
-- `Alt+1` - Toggle read/stop
-- `Alt+2` - Cycle speed
-- `Alt+3` - Cycle voice
-- `Alt+4` - Exit
-
-If another app already uses these, choose `Ctrl+Alt` or `Ctrl+Shift` under
-`Options`, `Hotkeys`; the keys stay 1-4 & the tray menu shows the current set. Voxi
-hotkeys do not open the foreground app's menu bar when Alt is released. Bare Alt
-still works normally.
-
-The menu shows Read while idle & Stop while speaking, including live updates
-while open. Read uses a speech bubble & Stop uses a stop square. Selecting Stop
-never starts another reading. The voice menu shows Eva or Guy; changes announce
-only the voice's first name: Eva or Guy.
-
-Changing speed while reading preserves your place. Eva changes speed directly;
-Guy resumes at the current word because its embedded engine cannot adjust an
-utterance already in progress. Guy may repeat that word. The speed presets are
-Slow, Mid & Fast (SAPI rates 0, 5 & 10). Speed announcements replace earlier
-announcements immediately; only clipboard readings are resumed.
-
-The silent tail uses PCM audio on the same speech output for both voices. Guy's
-embedded engine ignores XML silence tags. This is an app-side workaround;
-whether it resolves Bluetooth clipping depends on the audio device & driver.
-During the silent tail, the tray icon is idle. `Alt+1` starts the next reading
-immediately & `Alt+2` announces the new speed, replacing the remaining silence.
-
-## Text filters
-
-Right-click the tray icon & open `Filters` to toggle categories or choose a preset:
-
-- `Cleanup` shortens links, reads Markdown without formatting, decodes HTML entities &
-  drops copied UI prompts that sit on their own line.
-- `Pronunciation` fixes names & reads math symbols such as `!=`, `≤` & `2*3`.
-- `Acronyms` expands shorthand such as AFAIK & a standalone uppercase FR.
-- `Emoji` reads common emoji as words.
-- `None` reads the clipboard exactly as copied.
-- `All` applies every filter above.
-
-Changing categories individually shows `Custom`. Voice & speed announcements always use
-All. None still replaces control characters & escapes XML so every voice gets valid
-input. Voxi saves the voice, speed, filters & hotkeys to `%APPDATA%\Voxi\settings.txt`.
-
-## Options
-
-- `Start with Windows` launches Voxi when you sign in. It shows as off after Voxi moves
-  to another folder or is disabled in Task Manager; selecting it again fixes either.
-- `Hotkeys` picks the modifier for the 1-4 hotkeys.
-- `Edit words…` opens `%APPDATA%\Voxi\words.txt`, created on first use. Add one
-  pronunciation per line as `written = spoken`, such as `Ghibli = Jiblee`. Entries match
-  whole words, ignore case & apply with the Pronunciation filter, before the built-in
-  dictionary. Saved changes apply to the next reading.
-
-## Install
-
-Download `voxi-*-windows-x64.zip` from
-[Releases](https://github.com/JamesMDon/Voxi/releases), extract it to a permanent
-folder, & run `Voxi.exe`. The portable package uses installed SAPI voices;
-Microsoft Guy is an optional separate download.
-
-To add Guy, exit Voxi & run this from the extracted folder:
+The portable app uses an installed Microsoft Eva voice. For the optional offline Guy voice, exit Voxi & run this in the extracted folder.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/setup-guy.ps1
 ```
 
-Each release includes a `.sha256` file. Compare its value with
-`Get-FileHash .\voxi-*-windows-x64.zip -Algorithm SHA256` before extracting.
+## Controls
+
+| Default | Action |
+| --- | --- |
+| `Alt+1` | Read the clipboard or stop playback |
+| `Alt+2` | Cycle Slow, Mid & Fast (SAPI rates 0, 5 & 10) |
+| `Alt+3` | Switch voice |
+| `Alt+4` | Exit |
+
+Left-click the tray icon to read or stop. Hover to check voice, speed & playback state. Right-click for the menu. Read/Stop, speed & voice update while the menu is open. Selecting Stop never starts another reading.
+
+Choose **Hotkeys** to switch the modifier to `Ctrl+Alt` or `Ctrl+Shift`. The number keys stay the same. If another app has claimed a shortcut, Voxi keeps your working set. If the conflict happens at launch, the tray stays usable. Choose the same preset to retry. Bare Alt still works normally.
+
+Speed changes keep your place. Eva changes speed directly. Guy restarts at the current word & may repeat it. New speed announcements replace previous ones.
+
+Voxi queues two seconds of silent PCM on the same output to reduce clipped Bluetooth endings. Results depend on your device & driver. During silence the icon shows Ready, so you can start a new reading immediately. Polling stops when the queue finishes or you stop playback.
+
+## Filters
+
+- **Cleanup** reads Markdown labels & table cells, skips divider rows, shortens URLs, decodes HTML entities & removes standalone UI prompts. An intentional `:|` still reaches the voice.
+- **Pronunciation** applies custom words, name corrections & spoken math such as `!=`, `≤` & `2*3`.
+- **Acronyms** expands shorthand such as AFAIK & the standalone uppercase FR.
+- **Emoji** reads common emoji as words.
+
+Choose **All**, **None** or individual categories. Custom marks a mix of categories. None still normalizes whitespace & unsafe control characters. Voxi escapes XML for Eva. Voice & speed announcements use built-in rules only.
+
+### Custom pronunciations
+
+Choose **Filters > Edit pronunciations…**. Add one entry per line to `%APPDATA%\Voxi\words.txt` & save. With Pronunciation on, changes apply to the next clipboard reading.
+
+```text
+SQL = sequel
+Studio Ghibli = Studio Ghee-blee
+C++ = C plus plus
+```
+
+Matches ignore case. The longest matching phrase wins. For duplicates, the last valid entry wins. Voxi skips comments starting with `#` & blank entries. Replacements are spoken literally, so they cannot trigger another dictionary entry.
+
+Voxi saves voice, speed, filters & hotkeys in `%APPDATA%\Voxi\settings.txt`.
 
 ## Build
 
-Voxi requires Windows, Rust 1.80 or newer, and the Windows SDK resource compiler.
+Voxi requires Windows, Rust 1.80 or newer & the Windows SDK resource compiler.
 
 ```powershell
 cargo build --release --locked
@@ -105,15 +66,15 @@ cargo build --release --locked
 
 The executable is written to `target/release/Voxi.exe`.
 
-Microsoft Guy is loaded when `runtime/natural` is installed beside `Voxi.exe`. Voxi uses registration-free COM activation and does not register the adapter system-wide. Guy is the default and first voice, with Eva second as the lightweight SAPI fallback. If Guy cannot initialize or later rejects a speech request, Voxi switches to Eva and keeps working.
+Voxi prewarms Guy when `runtime/natural` is installed beside `Voxi.exe`. It uses registration-free COM activation. Guy is the default. Voxi falls back to Eva when available if Guy cannot initialize or rejects a reading.
 
-To install Guy from the adapter's official release and Microsoft's official US English voice package:
+To add Guy to the release build, run this from the repository root.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/setup-guy.ps1 -Destination .\target\release\runtime\natural
 ```
 
-The script verifies both downloads by SHA-256 and extracts only the 64-bit runtime files Voxi needs. The downloaded Microsoft files remain outside version control. See `THIRD_PARTY_NOTICES.md` for source and license details.
+The script verifies both downloads by SHA-256 & extracts only the 64-bit runtime files Voxi needs. Microsoft files stay outside version control. See [third-party notices](THIRD_PARTY_NOTICES.md) for sources & licenses.
 
 ## Development
 

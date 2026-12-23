@@ -8,7 +8,7 @@ use windows::Win32::Media::Speech::{
 use windows::Win32::System::ApplicationInstallationAndServicing::{
     ActivateActCtx, CreateActCtxW, DeactivateActCtx, ReleaseActCtx, ACTCTXW,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -148,15 +148,19 @@ pub(crate) unsafe fn load_guy(default_rate: i32) -> Result<Option<NaturalVoice>>
 
     let mut guy = None;
     for index in 0..count {
-        let token = enumerator.Item(index)?;
-        let name = token_name(&token)?;
+        let Ok(token) = enumerator.Item(index) else {
+            continue;
+        };
+        let Ok(name) = crate::token_name(&token) else {
+            continue;
+        };
         if name.to_lowercase().contains("guy") {
-            guy = Some((name, token));
+            guy = Some(token);
             break;
         }
     }
 
-    let Some((_, token)) = guy else {
+    let Some(token) = guy else {
         return Err(Error::new(
             E_FAIL,
             "The bundled Microsoft Guy voice was not found.".into(),
@@ -171,7 +175,7 @@ pub(crate) unsafe fn load_guy(default_rate: i32) -> Result<Option<NaturalVoice>>
 
     engine.SetVolume(0)?;
     let warmup = engine.Speak(windows::core::w!("Voxi ready"), SPF_DEFAULT.0 as u32, None);
-    let _ = engine.SetVolume(100);
+    engine.SetVolume(100)?;
     warmup?;
 
     Ok(Some(NaturalVoice {
@@ -179,13 +183,6 @@ pub(crate) unsafe fn load_guy(default_rate: i32) -> Result<Option<NaturalVoice>>
         token,
         runtime,
     }))
-}
-
-unsafe fn token_name(token: &ISpObjectToken) -> Result<String> {
-    let value = token.GetStringValue(None)?;
-    let name = value.to_string();
-    CoTaskMemFree(Some(value.as_ptr().cast()));
-    Ok(name?)
 }
 
 unsafe fn activate(manifest: &Path) -> Result<NaturalRuntime> {

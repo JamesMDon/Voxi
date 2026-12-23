@@ -23,7 +23,7 @@ enum IconKind {
     Speed,
     Voice,
     Filter,
-    Options,
+    Hotkeys,
     Exit,
 }
 
@@ -41,17 +41,12 @@ pub(crate) struct MenuIcons {
     bitmaps: [OwnedBitmap; 4],
     stop: OwnedBitmap,
     filter: OwnedBitmap,
-    options: OwnedBitmap,
+    hotkeys: OwnedBitmap,
 }
 
 impl MenuIcons {
-    /// Items are addressed by command ID; submenus have none, so their icons use positions.
-    pub(crate) unsafe fn install(
-        menu: HMENU,
-        item_ids: [usize; 4],
-        submenu_positions: Option<(u32, u32)>,
-    ) -> Result<Self> {
-        let icons = Self {
+    pub(crate) unsafe fn new() -> Result<Self> {
+        Ok(Self {
             bitmaps: [
                 create_bitmap(IconKind::Read)?,
                 create_bitmap(IconKind::Speed)?,
@@ -60,14 +55,28 @@ impl MenuIcons {
             ],
             stop: create_bitmap(IconKind::Stop)?,
             filter: create_bitmap(IconKind::Filter)?,
-            options: create_bitmap(IconKind::Options)?,
-        };
+            hotkeys: create_bitmap(IconKind::Hotkeys)?,
+        })
+    }
 
+    /// Submenus have no command ID, so their icons use positions.
+    pub(crate) unsafe fn install(
+        &self,
+        menu: HMENU,
+        item_ids: [usize; 4],
+        submenu_positions: [u32; 2],
+        stopping: bool,
+    ) -> Result<()> {
         let by_id = item_ids.into_iter().map(|id| (id as u32, false));
-        let by_position = submenu_positions
-            .into_iter()
-            .flat_map(|(filter, options)| [(filter, true), (options, true)]);
-        let bitmaps = icons.bitmaps.iter().chain([&icons.filter, &icons.options]);
+        let bitmaps = [
+            self.read_bitmap(stopping),
+            self.bitmaps[1].0,
+            self.bitmaps[2].0,
+            self.bitmaps[3].0,
+            self.filter.0,
+            self.hotkeys.0,
+        ];
+        let by_position = submenu_positions.map(|position| (position, true));
         for ((item, is_position), bitmap) in by_id.chain(by_position).zip(bitmaps) {
             SetMenuItemInfoW(
                 menu,
@@ -76,13 +85,13 @@ impl MenuIcons {
                 &MENUITEMINFOW {
                     cbSize: size_of::<MENUITEMINFOW>() as u32,
                     fMask: MIIM_BITMAP,
-                    hbmpItem: bitmap.0,
+                    hbmpItem: bitmap,
                     ..Default::default()
                 },
             )?;
         }
 
-        Ok(icons)
+        Ok(())
     }
 
     pub(crate) fn read_bitmap(&self, stopping: bool) -> HBITMAP {
@@ -172,13 +181,14 @@ fn contains(kind: IconKind, x: f32, y: f32) -> bool {
             triangle(x, y, (2.0, 3.0), (14.0, 3.0), (8.0, 9.5))
                 || rounded_rect(x, y, 6.8, 8.0, 9.2, 13.5, 0.7)
         }
-        IconKind::Options => {
-            [(4.0, 5.5), (8.0, 10.5), (12.0, 6.5)]
-                .into_iter()
-                .any(|(line_y, knob_x)| {
-                    distance_to_segment(x, y, 2.5, line_y, 13.5, line_y) <= 0.75
-                        || (x - knob_x).powi(2) + (y - line_y).powi(2) <= 2.0 * 2.0
-                })
+        IconKind::Hotkeys => {
+            let border = rounded_rect(x, y, 1.0, 3.0, 15.0, 13.0, 2.0)
+                && !rounded_rect(x, y, 2.25, 4.25, 13.75, 11.75, 0.75);
+            let keys = (5.5..=8.5).contains(&y)
+                && (3.5..=12.5).contains(&x)
+                && (x - 3.5) % 2.6 < 1.25
+                && (y - 5.5) % 2.0 < 1.0;
+            border || keys || rounded_rect(x, y, 5.0, 9.5, 11.0, 10.5, 0.5)
         }
         IconKind::Exit => {
             distance_to_segment(x, y, 3.5, 3.5, 12.5, 12.5) <= 1.15
@@ -241,7 +251,7 @@ mod tests {
             IconKind::Speed,
             IconKind::Voice,
             IconKind::Filter,
-            IconKind::Options,
+            IconKind::Hotkeys,
             IconKind::Exit,
         ] {
             let pixels = rasterize(kind);

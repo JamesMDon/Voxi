@@ -17,7 +17,6 @@ windows = { version = "0.52.0", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
-    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_Security",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -27,7 +26,9 @@ windows = { version = "0.52.0", features = [
     "Win32_Graphics_Gdi",
 ] }
 arboard = { version = "3.6", default-features = false }
+aho-corasick = "1.1"
 regex = "1.12"
+regex-syntax = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false }
 html-escape = "0.2"
 
