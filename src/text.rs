@@ -1,13 +1,10 @@
-use pulldown_cmark::{Event, Parser, TagEnd};
+mod dictionary;
+
+pub(crate) use dictionary::Pronunciations;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::borrow::Cow;
 use std::sync::LazyLock;
-
-struct Rule {
-    category: FilterCategory,
-    re: Regex,
-    replacement: &'static str,
-}
 
 /// Optional text filters. None disables all of them; whitespace normalization and
 /// XML escaping for SAPI always remain, since they keep speech input valid.
@@ -111,14 +108,17 @@ static MULTIPLICATION: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static WEB_URL: LazyLock<Regex> = LazyLock::new(|| {
+    // Keep the host search on the fast ASCII matcher, even in documents
+    // containing emoji. Check Unicode word boundaries on actual hits below.
     Regex::new(
-        r#"(?i)\b(?:(?:https?|ftp)://)?(?:www\.)?((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63})\b(?::[0-9]+)?(?:[/?#][^\s<>"']*)?"#,
+        r#"(?i-u:\b(?:(?:https?|ftp)://)?(?:www\.)?((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63})\b)(?::[0-9]+)?(?:[/?#](?:\\\||[^\s<>"'|])*)?"#,
     )
     .expect("Voxi web URL pattern must be valid")
 });
 
 static FILE_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\bfile:///[a-z]:/[^\s<>"']*"#).expect("Voxi file URL pattern must be valid")
+    Regex::new(r#"(?i)\bfile:///[a-z]:/(?:\\\||[^\s<>"'|])*"#)
+        .expect("Voxi file URL pattern must be valid")
 });
 
 static AUTOLINK: LazyLock<Regex> = LazyLock::new(|| {
@@ -126,178 +126,37 @@ static AUTOLINK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("Voxi autolink pattern must be valid")
 });
 
-static DICTIONARY: LazyLock<Vec<Rule>> = LazyLock::new(|| {
-    use FilterCategory::*;
-    let mut rules = Vec::new();
-
-    let mut add_regex = |category: FilterCategory, pattern: &str, replacement: &'static str| {
-        rules.push(Rule {
-            category,
-            re: Regex::new(pattern).expect("Voxi dictionary patterns must be valid"),
-            replacement,
-        });
-    };
-
-    // Expand multi-character operators before the speech engine interprets
-    // their punctuation one character at a time. Handle the longer JavaScript
-    // form first so the != rule cannot split it.
-    add_regex(Pronunciation, r"!==", " is not strictly equal to ");
-    add_regex(Pronunciation, r"[\t ]*!=[\t ]*", " is not equal to ");
-    add_regex(
-        Pronunciation,
-        r"[\t ]*(?:<=|≤)[\t ]*",
-        " is less than or equal to ",
-    );
-    add_regex(
-        Pronunciation,
-        r"[\t ]*(?:>=|≥)[\t ]*",
-        " is greater than or equal to ",
-    );
-    add_regex(Pronunciation, r"[\t ]*≠[\t ]*", " is not equal to ");
-    add_regex(Pronunciation, r"[\t ]*≈[\t ]*", " approximately ");
-    add_regex(Pronunciation, r"[\t ]*×[\t ]*", " times ");
-    add_regex(Pronunciation, r"[\t ]*÷[\t ]*", " divided by ");
-    add_regex(Pronunciation, r"[\t ]*±[\t ]*", " plus or minus ");
-
-    // Copied UI prompts are clutter only on their own line; mid-sentence mentions stay.
-    for prompt in [
-        "To view keyboard shortcuts, press question mark",
-        "View keyboard shortcuts",
-        "Next Reply",
-    ] {
-        add_regex(
-            Cleanup,
-            &format!(r"(?im)^[\t ]*{}[\t ]*(?:\r?\n|$)", regex::escape(prompt)),
-            "",
-        );
-    }
-
-    let mut add = |category: FilterCategory,
-                   phrase: &str,
-                   replacement: &'static str,
-                   word_boundaries: bool| {
-        let pattern = if word_boundaries {
-            format!(r"(?i)\b{}\b", regex::escape(phrase))
-        } else {
-            format!(r"(?i){}", regex::escape(phrase))
-        };
-        rules.push(Rule {
-            category,
-            re: Regex::new(&pattern).expect("escaped Voxi dictionary patterns must be valid"),
-            replacement,
-        });
-    };
-
-    add(Cleanup, "*", "", false);
-
-    add(Emoji, "😭", " Sob ", false);
-    add(Emoji, "😂", " Joy ", false);
-    add(Emoji, "🔥", " Fire ", false);
-    add(Emoji, "❤️", " Heart ", false);
-    add(Emoji, "👍", " Thumbs up ", false);
-    add(Emoji, "🎉", " Party ", false);
-
-    add(Pronunciation, "Ableton", "Abelten", true);
-    add(Pronunciation, "AOC", "A.O.C.", true);
-    add(Pronunciation, "Aesop", "Ace-op", true);
-    add(Pronunciation, "Aes", "Ace", true);
-    add(Pronunciation, "Bastiat", "Bah-stee-aught", true);
-    add(Pronunciation, "Calendly", "Cal-endly", true);
-    add(Pronunciation, "Camus", "Camu", true);
-    add(Pronunciation, "Carrd", "Card", true);
-    add(Pronunciation, "Cerave", "CeraVee", true);
-    add(Pronunciation, "Conversion", "Convursion", true);
-    add(Pronunciation, "CopyQ", "CopyCue", true);
-    add(Pronunciation, "Cuck", "Cuhck", true);
-    add(Pronunciation, "Culinary", "Cullinary", true);
-    add(Pronunciation, "Chapo", "Chap-o", true);
-    add(Pronunciation, "Chatgpt", "ChatGPT", true);
-    add(Pronunciation, "DeSantis", "De-Santis", true);
-    add(Pronunciation, "DMing", "D-M-ing", true);
-    add(Pronunciation, "Doja", "Doeja", true);
-    add(Pronunciation, "Elgato", "El-got-o", true);
-    add(Pronunciation, "Fage", "Fa-yay", true);
-    add(Pronunciation, "Ghibli", "Jiblee", true);
-    add(Pronunciation, "Giga", "Gigga", true);
-    add(Pronunciation, "Github", "GitHub", true);
-    add(Pronunciation, "Glutes", "Glootes", true);
-    add(Pronunciation, "Goku", "Go-ku", true);
-    add(Pronunciation, "Hormozi", "Hormoezee", true);
-    add(Pronunciation, "Huberman", "Hewberman", true);
-    add(Pronunciation, "JavaScript", "Java-Script", true);
-    add(Pronunciation, "Joji", "Joegee", true);
-    add(Pronunciation, "Kasa", "Casa", true);
-    add(Pronunciation, "Kayfabe", "Kay-fabe", true);
-    add(Pronunciation, "Kimya", "Kim-ya", true);
-    add(Pronunciation, "Kobe", "Co-be", true);
-    add(Pronunciation, "LeadSynth.com", "LeadSynth dot com", false);
-    add(Pronunciation, "Leevi", "Levy", true);
-    add(Pronunciation, "Leila", "Layla", true);
-    add(Pronunciation, "Livestream", "Lyevstream", true);
-    add(Pronunciation, "Monetiz", "Mahnetiz", false);
-    add(Pronunciation, "Mozi", "Moezee", true);
-    add(Pronunciation, "Munger", "Mun-gir", true);
-    add(Pronunciation, "Pantone", "Pan-tone", true);
-    add(Pronunciation, "Paracord", "Parahcord", true);
-    add(Pronunciation, "PreCheck", "Pre-Check", true);
-    add(Pronunciation, "Rapport", "Rapore", true);
-    add(Pronunciation, "Rangeman", "Range-Man", true);
-    add(Pronunciation, "RevShare", "Rev-Share", true);
-    add(Pronunciation, "Schopenhauer", "Showpenhower", true);
-    add(Pronunciation, "Sneako", "Sneak-o", true);
-    add(Pronunciation, "Tiktok", "TikTok", true);
-    add(Pronunciation, "ToDos", "To Dos", true);
-    add(Pronunciation, "ToDo", "To Do", true);
-    add(Pronunciation, "Toup", "Tooop", true);
-    add(Pronunciation, "Upsell", "Up-sell", true);
-    add(Pronunciation, "Vegeta", "Veg-eatuh", true);
-    add(Pronunciation, "Webhook", "Web-hook", true);
-    add(Pronunciation, "Whitespace", "White-space", true);
-    add(Pronunciation, "Wordcel", "Wordcell", true);
-    add(Pronunciation, "Xmas", "Christmas", true);
-    add(Pronunciation, "Zherka", "Zerka", true);
-
-    add(Abbreviations, "AFAICT", "As far as I can tell", true);
-    add(Abbreviations, "AFAIK", "As far as I know", true);
-    add(Abbreviations, "IIRC", "If I recall correctly", true);
-    add(Abbreviations, "IMO", "In my opinion", true);
-    add(Abbreviations, "SEO", "S-E-O", true);
-    add(Abbreviations, "TBQH", "To be quite honest", true);
-    add(Abbreviations, "TBH", "To be honest", true);
-    add(Abbreviations, "YC", "Y-C", true);
-
-    rules
-});
-
-// Uppercase only, and not beside a dot, so "example.fr" & "fr" are left alone.
-static FR_ABBREVIATION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bFR\b").expect("Voxi FR pattern must be valid"));
-
 pub(crate) fn initialize() {
-    LazyLock::force(&FR_ABBREVIATION);
     LazyLock::force(&MULTIPLICATION);
     LazyLock::force(&WEB_URL);
     LazyLock::force(&FILE_URL);
     LazyLock::force(&AUTOLINK);
-    LazyLock::force(&DICTIONARY);
+    dictionary::initialize();
 }
 
-fn trailing_url_punctuation(url: &str) -> &str {
-    let mut parentheses = url.matches(')').count() as isize - url.matches('(').count() as isize;
-    let mut brackets = url.matches(']').count() as isize - url.matches('[').count() as isize;
-    let mut braces = url.matches('}').count() as isize - url.matches('{').count() as isize;
+fn url_suffix(url: &str) -> &str {
+    // A Markdown delimiter may be followed immediately by emphasis or more
+    // words. Preserve everything from the first unmatched closer onward.
+    let mut depth = [0usize; 3];
     let mut end = url.len();
-    for (offset, character) in url.char_indices().rev() {
-        match character {
-            '.' | ',' | '!' | '?' | ';' | ':' | '。' | '！' | '？' => {}
-            ')' if parentheses > 0 => parentheses -= 1,
-            ']' if brackets > 0 => brackets -= 1,
-            '}' if braces > 0 => braces -= 1,
-            _ => break,
+    for (offset, byte) in url.bytes().enumerate() {
+        let index = match byte {
+            b'(' | b')' => 0,
+            b'[' | b']' => 1,
+            b'{' | b'}' => 2,
+            _ => continue,
+        };
+        if matches!(byte, b'(' | b'[' | b'{') {
+            depth[index] += 1;
+        } else if depth[index] == 0 {
+            end = offset;
+            break;
+        } else {
+            depth[index] -= 1;
         }
-        end = offset;
     }
-    &url[end..]
+    let body = url[..end].trim_end_matches(['.', ',', '!', '?', ';', ':', '。', '！', '？']);
+    &url[body.len()..]
 }
 
 fn expand_multiplication(text: &str) -> Cow<'_, str> {
@@ -310,18 +169,83 @@ fn expand_multiplication(text: &str) -> Cow<'_, str> {
     })
 }
 
-fn markdown_text(text: &str) -> String {
-    // Entities were already decoded once. Protect remaining ampersands from a
-    // second decode by the Markdown parser, including inside code/HTML events.
-    let protected = text.replace('&', "&amp;");
-    let mut result = String::with_capacity(text.len());
-    for event in Parser::new(&protected) {
+// Markdown normally discards cells beyond the header width. For speech, keep
+// the whole row, including unescaped pipes inside code such as `x || y`.
+fn append_wide_row(result: &mut String, row: &str) {
+    let mut cell = String::new();
+    let mut finish_cell = |cell: &mut String| {
+        if !cell.trim().is_empty() {
+            result.push_str(cell.trim());
+            result.push_str(", ");
+        }
+        cell.clear();
+    };
+    for (event, range) in Parser::new(row).into_offset_iter() {
         match event {
+            Event::Text(value) if !row[range.clone()].contains('|') => cell.push_str(&value),
+            Event::Text(value) => {
+                // An escaped pipe can start a text event which also contains
+                // the rest of the row. Only that first pipe is literal.
+                let mut value = value.as_ref();
+                if row[..range.start].ends_with('\\') && value.starts_with('|') {
+                    cell.push('|');
+                    value = &value[1..];
+                }
+                for (i, part) in value.split('|').enumerate() {
+                    if i != 0 {
+                        finish_cell(&mut cell);
+                    }
+                    cell.push_str(part);
+                }
+            }
+            Event::Code(value) | Event::Html(value) | Event::InlineHtml(value) => {
+                cell.push_str(&html_escape::decode_html_entities(&value));
+            }
+            _ => {}
+        }
+    }
+    finish_cell(&mut cell);
+}
+
+fn markdown_text(text: &str) -> String {
+    let protected = protect_markdown(text);
+    let mut result = String::with_capacity(text.len());
+    let mut row_start = 0;
+    let mut cell_start = 0;
+    let mut cell_end = 0;
+    for (event, range) in Parser::new_ext(&protected, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::TableHead | Tag::TableRow) => {
+                row_start = result.len();
+                cell_end = range.start;
+            }
+            Event::Start(Tag::TableCell) => cell_start = result.len(),
+            Event::End(TagEnd::TableCell) => {
+                cell_end = range.end;
+                if result.len() > cell_start {
+                    result.push_str(", ");
+                }
+            }
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                if !protected[cell_end..range.end]
+                    .trim_matches([' ', '|', '\r', '\n'])
+                    .is_empty()
+                {
+                    result.truncate(row_start);
+                    append_wide_row(&mut result, &protected[range]);
+                }
+                if result.ends_with(", ") {
+                    result.truncate(result.len() - 2);
+                }
+                result.push('\n');
+            }
             Event::Text(value) => result.push_str(&value),
             Event::Code(value) | Event::Html(value) | Event::InlineHtml(value) => {
                 result.push_str(&html_escape::decode_html_entities(&value));
             }
-            Event::SoftBreak | Event::HardBreak | Event::Rule => result.push('\n'),
+            Event::SoftBreak | Event::HardBreak | Event::Rule | Event::End(TagEnd::Table) => {
+                result.push('\n')
+            }
             Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock) => {
                 result.push_str("\n\n");
             }
@@ -331,105 +255,237 @@ fn markdown_text(text: &str) -> String {
             _ => {}
         }
     }
-    result.trim_end_matches('\n').to_owned()
+    result.truncate(result.trim_end_matches('\n').len());
+    result
 }
 
-fn expand_standalone_fr(text: &str) -> Cow<'_, str> {
-    FR_ABBREVIATION.replace_all(text, |captures: &regex::Captures<'_>| {
-        let found = captures.get(0).expect("a match has a whole capture");
-        let before = text[..found.start()].chars().next_back();
-        let after = text[found.end()..].chars().next();
-        if before == Some('.') || after == Some('.') {
-            "FR".to_owned()
-        } else {
-            "For Real".to_owned()
-        }
+fn is_alignment_row(line: &str) -> bool {
+    // Partial selections & fenced examples may contain a row without a header.
+    if !line.contains('|') || line == ":-|" {
+        return false;
+    }
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let line = line.strip_suffix('|').unwrap_or(line);
+    line.split('|').all(|cell| {
+        let cell = cell.trim();
+        let cell = cell.strip_prefix(':').unwrap_or(cell);
+        let dashes = cell.strip_suffix(':').unwrap_or(cell);
+        !dashes.is_empty() && dashes.bytes().all(|b| b == b'-')
     })
 }
 
-fn preprocess_text(text: &str, options: FilterOptions) -> String {
-    let decoded = if options.cleanup {
-        html_escape::decode_html_entities(text)
-    } else {
-        Cow::Borrowed(text)
-    };
-    let normalized: String = decoded
-        .chars()
-        .map(|character| match character {
-            // Copied web text often uses nonbreaking or thin spaces and U+2212.
+// The Markdown parser decodes entities once more. Protect existing ampersands
+// and encode the pipe in a standalone face so it can't become a cell boundary.
+fn protect_markdown(text: &str) -> Cow<'_, str> {
+    if !text.contains('&') && !text.contains(":|") {
+        return Cow::Borrowed(text);
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (pos, c) in text.char_indices() {
+        match c {
+            '&' => {
+                result.push_str(&text[copied..pos]);
+                result.push_str("&amp;");
+                copied = pos + 1;
+            }
+            ':' if text[pos..].starts_with(":|") => {
+                let before = text[..pos].chars().next_back();
+                let after = text[pos + 2..].chars().next();
+                result.push_str(&text[copied..pos]);
+                if before.is_some_and(|c| !c.is_whitespace())
+                    || after.is_some_and(|c| !c.is_whitespace())
+                {
+                    // Spaces before cell boundaries are valid in alignment rows.
+                    result.push_str(": |");
+                } else {
+                    result.push_str(":&#124;");
+                }
+                copied = pos + 2;
+            }
+            _ => {}
+        }
+    }
+    result.push_str(&text[copied..]);
+    Cow::Owned(result)
+}
+
+// A regex that finds nothing borrows the input. Keep the existing allocation
+// in that case, especially for long clipboard readings.
+fn replace_if_changed(text: &mut String, transform: impl FnOnce(&str) -> Cow<'_, str>) {
+    if let Cow::Owned(changed) = transform(text) {
+        *text = changed;
+    }
+}
+
+fn simplify_urls(text: &mut String) {
+    if text.contains("://") {
+        if text.contains('<') {
+            replace_if_changed(text, |s| AUTOLINK.replace_all(s, "$1"));
+        }
+        if text.contains(":///") {
+            replace_if_changed(text, |s| {
+                FILE_URL.replace_all(s, |captures: &regex::Captures<'_>| {
+                    format!("file{}", url_suffix(&captures[0]))
+                })
+            });
+        }
+    }
+    // Skip the URL regex for ordinary sentence punctuation.
+    if text.match_indices('.').any(|(i, _)| {
+        text.as_bytes()
+            .get(i + 1)
+            .is_some_and(u8::is_ascii_alphabetic)
+    }) {
+        replace_if_changed(text, |s| {
+            WEB_URL.replace_all(s, |captures: &regex::Captures<'_>| {
+                let start = captures.get(0).unwrap().start();
+                let end = captures.get(1).unwrap().end();
+                if s[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(regex_syntax::is_word_character)
+                    || s[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(regex_syntax::is_word_character)
+                {
+                    return captures[0].to_owned();
+                }
+                format!("{}{}", &captures[1], url_suffix(&captures[0]))
+            })
+        });
+    }
+}
+
+fn is_noise_line(line: &str) -> bool {
+    let line = line.trim();
+    line.eq_ignore_ascii_case("Next Reply")
+        || line.eq_ignore_ascii_case("View keyboard shortcuts")
+        || line.eq_ignore_ascii_case("To view keyboard shortcuts, press question mark")
+        || is_alignment_row(line)
+}
+
+fn normalize(text: &str) -> Cow<'_, str> {
+    let mut result = String::new();
+    let mut copied = 0;
+    for (index, c) in text.char_indices() {
+        let replacement = match c {
+            '\r' | '\n' => continue,
+            // NUL truncates SAPI input. Other XML 1.0 exclusions can make
+            // Eva reject an entire reading, even when filters are disabled.
+            '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => ' ',
+            c if c.is_ascii() => continue,
             '−' => '-',
             '\u{0085}' | '\u{2028}' | '\u{2029}' => '\n',
-            c if c.is_whitespace() && !matches!(c, '\r' | '\n') => ' ',
-            // NUL would truncate the null-terminated input passed to SAPI.
-            '\0' => ' ',
-            c => c,
-        })
-        .collect();
-    let mut processed = normalized;
-    if options.cleanup {
-        let autolinks = AUTOLINK.replace_all(&processed, "$1");
-        let files = FILE_URL.replace_all(&autolinks, |captures: &regex::Captures<'_>| {
-            format!("file{}", trailing_url_punctuation(&captures[0]))
-        });
-        let urls = WEB_URL.replace_all(&files, |captures: &regex::Captures<'_>| {
-            format!("{}{}", &captures[1], trailing_url_punctuation(&captures[0]))
-        });
-        processed = urls.into_owned();
-    }
-    if options.pronunciation {
-        // Expand numeric multiplication before the dictionary mutes other asterisks.
-        // Do this before Markdown too: 2*3*4 otherwise looks like emphasis.
-        processed = expand_multiplication(&processed).into_owned();
-    }
-    if options.cleanup {
-        processed = markdown_text(&processed);
-    }
-    if options.pronunciation {
-        // Formatting or escaped stars can hide operands until Markdown is removed.
-        processed = expand_multiplication(&processed).into_owned();
-    }
-    for rule in DICTIONARY.iter() {
-        if options.is_enabled(rule.category) && rule.re.is_match(&processed) {
-            processed = rule
-                .re
-                .replace_all(&processed, rule.replacement)
-                .into_owned();
+            c if c.is_whitespace() => ' ',
+            _ => continue,
+        };
+        if copied == 0 {
+            result.reserve(text.len());
         }
+        result.push_str(&text[copied..index]);
+        result.push(replacement);
+        copied = index + c.len_utf8();
     }
-    if options.abbreviations {
-        processed = expand_standalone_fr(&processed).into_owned();
+    if copied == 0 {
+        return Cow::Borrowed(text);
     }
-    processed
+    result.push_str(&text[copied..]);
+    Cow::Owned(result)
 }
 
-// The caller passes already-cleaned text, so restarting speech cannot apply
-// dictionary substitutions or entity decoding twice.
-pub(crate) fn to_sapi_xml(processed: &str) -> String {
-    let mut escaped = String::with_capacity(processed.len());
-    for character in processed.chars() {
-        match character {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
-            _ => escaped.push(character),
-        }
-    }
-
-    format!("<speak version='1.0'>{escaped}</speak>")
+pub(crate) fn to_plain_text(input: impl Into<String>, options: FilterOptions) -> String {
+    with_pronunciations(input.into(), options, None)
 }
 
-pub(crate) fn to_plain_text(text: &str, options: FilterOptions) -> String {
-    preprocess_text(text, options)
+pub(crate) fn with_pronunciations(
+    mut text: String,
+    options: FilterOptions,
+    words: Option<&Pronunciations>,
+) -> String {
+    if options.cleanup && text.contains('&') {
+        replace_if_changed(&mut text, html_escape::decode_html_entities);
+    }
+    replace_if_changed(&mut text, normalize);
+    if options.cleanup {
+        simplify_urls(&mut text);
+    }
+    // Before Markdown, so chains such as 2*3*4 aren't read as emphasis.
+    if options.pronunciation && text.contains('*') {
+        replace_if_changed(&mut text, expand_multiplication);
+    }
+    if options.cleanup {
+        text = markdown_text(&text);
+        if text.lines().any(is_noise_line) {
+            text = text
+                .split_inclusive('\n')
+                .filter(|line| !is_noise_line(line))
+                .collect();
+        }
+        if text.contains('*') {
+            // Formatting or escaped stars can hide operands until Markdown is removed.
+            if options.pronunciation {
+                replace_if_changed(&mut text, expand_multiplication);
+            }
+            text.retain(|c| c != '*');
+        }
+    }
+    dictionary::apply(&mut text, options, words);
+    text
+}
+
+// Encode directly into SAPI's null-terminated UTF-16 buffer. Natural voices
+// take plain text, while Eva requires XML with all user markup escaped.
+pub(crate) fn speech_input(processed: &str, natural: bool) -> Vec<u16> {
+    const OPEN: &str = "<speak version='1.0'>";
+    const CLOSE: &str = "</speak>";
+    let mut wide = Vec::with_capacity(processed.len() + OPEN.len() + CLOSE.len() + 1);
+    if natural {
+        wide.extend(processed.encode_utf16());
+    } else {
+        wide.extend(OPEN.encode_utf16());
+        for unit in processed.encode_utf16() {
+            match unit {
+                0x26 => wide.extend("&amp;".encode_utf16()),
+                0x3C => wide.extend("&lt;".encode_utf16()),
+                0x3E => wide.extend("&gt;".encode_utf16()),
+                0x22 => wide.extend("&quot;".encode_utf16()),
+                0x27 => wide.extend("&apos;".encode_utf16()),
+                _ => wide.push(unit),
+            }
+        }
+        wide.extend(CLOSE.encode_utf16());
+    }
+    wide.push(0);
+    wide
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{to_sapi_xml, FilterCategory, FilterOptions};
+    use super::{FilterCategory, FilterOptions};
+
+    fn to_sapi_xml(processed: &str) -> String {
+        let mut wide = super::speech_input(processed, false);
+        assert_eq!(wide.pop(), Some(0));
+        String::from_utf16(&wide).unwrap()
+    }
+
+    #[test]
+    fn both_inputs_preserve_unicode_with_one_terminator() {
+        let text = "漢字 & 🦀 café";
+        assert_eq!(
+            super::speech_input(text, true),
+            text.encode_utf16().chain(Some(0)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            to_sapi_xml(text),
+            "<speak version='1.0'>漢字 &amp; 🦀 café</speak>"
+        );
+    }
 
     fn preprocess_text(text: &str) -> String {
-        super::preprocess_text(text, FilterOptions::ALL)
+        super::to_plain_text(text, FilterOptions::ALL)
     }
 
     fn to_plain_text(text: &str) -> String {
@@ -445,10 +501,90 @@ mod tests {
         );
         assert_eq!(raw("Tom &amp; Jerry"), "Tom &amp; Jerry");
         assert_eq!(raw("before\0after"), "before after");
+        assert_eq!(raw("A\u{1}B\u{1f}C\u{fffe}D\u{ffff}E"), "A B C D E");
+        assert_eq!(raw("|---|---:|---:|"), "|---|---:|---:|");
         assert_eq!(
             to_sapi_xml(&raw("AFAIK <ready> &")),
             "<speak version='1.0'>AFAIK &lt;ready&gt; &amp;</speak>"
         );
+    }
+
+    #[test]
+    fn tables_keep_cell_content_without_spoken_alignment_markers() {
+        for (input, expected) in [
+            ("|---|---:|---:|---:|---:|---:|", ""),
+            (
+                "Before\r\n | :--- | :---: | ---: |\r\nAfter",
+                "Before\nAfter",
+            ),
+            ("~~~\n|---|---:|---:|\n~~~", ""),
+            ("Item | Price\n--- | ---:\nPen | $2", "Item, Price\nPen, $2"),
+            (
+                "| A | B | C |\n|---|:---:|---:|\n| 1 || 3 |",
+                "A, B, C\n1, 3",
+            ),
+            (
+                "|Voice|Speed|\r\n|---|---:|\r\n|**Guy**|2*3|\r\n|Eva|5|",
+                "Voice, Speed\nGuy, 2 times 3\nEva, 5",
+            ),
+            (
+                "|Link|Count|\n|---|---:|\n|https://example.org/a|42|",
+                "Link, Count\nexample.org, 42",
+            ),
+            (
+                "|Link|Count|\n|---|---:|\n|https://example.org/a\\|b|42|\n|file:///C:/a\\|b|6|",
+                "Link, Count\nexample.org, 42\nfile, 6",
+            ),
+            (
+                "|A|B|\n|---|---:|\n|[Guide](https://example.org/a)|6|\n\nEnd.",
+                "A, B\nGuide, 6\n\nEnd.",
+            ),
+        ] {
+            assert_eq!(to_plain_text(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn wider_table_rows_never_lose_the_last_cells_or_inline_code() {
+        for (row, expected) in [
+            ("| one | two | **three** |", "one, two, three"),
+            ("| `x || y` | fallback |", "x || y, fallback"),
+            ("| a \\| b | 2 | 3 |", "a | b, 2, 3"),
+            ("| A | :| | B |", "A, :|, B"),
+            ("one | two | three | four", "one, two, three, four"),
+        ] {
+            let markdown = format!("Before\n\n| A | B |\n|---|---:|\n{row}\n| 4 | 5 |\n\nAfter");
+            assert_eq!(
+                to_plain_text(&markdown),
+                format!("Before\n\nA, B\n{expected}\n4, 5\n\nAfter")
+            );
+        }
+    }
+
+    #[test]
+    fn only_standalone_straight_faces_reach_the_voice_with_cleanup() {
+        for input in [
+            ":|",
+            ":-|",
+            "I feel :| today",
+            ":| okay",
+            "yes :|",
+            "a | b",
+            "x || y",
+            "a|---|b",
+        ] {
+            assert_eq!(to_plain_text(input), input);
+        }
+        assert_eq!(to_plain_text("Name:|value"), "Name: |value");
+        assert_eq!(
+            to_plain_text(
+                "| Who | Face | Cost |\n|---|---:|---:|\n| Me | :| | 5 |\n| You | :\\| | 2 |"
+            ),
+            "Who, Face, Cost\nMe, :|, 5\nYou, :|, 2"
+        );
+        assert_eq!(to_plain_text("a :| :| b &amp; c"), "a :| :| b & c");
+        assert_eq!(to_plain_text("x:| :|y"), "x: | : |y");
+        assert_eq!(super::to_plain_text("x:|y", FilterOptions::NONE), "x:|y");
     }
 
     #[test]
@@ -534,6 +670,15 @@ mod tests {
             "S-E-O and As far as I know"
         );
         assert_eq!(preprocess_text("freshness"), "freshness");
+        assert_eq!(preprocess_text("❤️Ghibli"), " Heart Jiblee");
+        assert_eq!(
+            preprocess_text("àSEO SEO中 SEO\u{301} _SEO SEO4"),
+            "àSEO SEO中 SEO\u{301} _SEO SEO4"
+        );
+        assert_eq!(
+            preprocess_text("AeSop aes TODOS ToDo monetize"),
+            "Ace-op Ace To Dos To Do Mahnetize"
+        );
     }
 
     #[test]
@@ -633,11 +778,17 @@ mod tests {
                 "example.com. Continue.",
             ),
             ("Email james@example.com.", "Email james@example.com."),
+            ("caféstore.com/path", "caféstore.com/path"),
+            ("example.comé/path", "example.comé/path"),
+            ("🔥https://example.com/記事 ok", " Fire example.com ok"),
             (
                 "See https://example.com/a_(b). Next.",
                 "See example.com. Next.",
             ),
             ("See (https://example.com/a_(b)).", "See (example.com)."),
+            ("**[Guide](https://example.com/a)**", "Guide"),
+            ("[Link](https://example.com/a_(b))today.", "Linktoday."),
+            ("[Link](file:///C:/foo.txt)now", "Linknow"),
         ] {
             assert_eq!(to_plain_text(input), expected, "input: {input}");
         }

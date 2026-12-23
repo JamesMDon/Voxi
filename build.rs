@@ -12,6 +12,6 @@ fn main() {
         .set_icon_with_id("assets/voxi-idle.ico", "2")
         .set("ProductName", "Voxi")
         .set("FileDescription", "Voxi")
-        .set("LegalCopyright", "MIT License");
+        .set("LegalCopyright", "Copyright (c) 2026 James M. Don");
     resource.compile().expect("failed to embed Voxi resources");
 }

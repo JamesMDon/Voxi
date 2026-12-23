@@ -6,7 +6,7 @@ use windows::Win32::Media::Speech::{
     SPVOICESTATUS,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, STREAM_SEEK_SET};
+use windows::Win32::System::Com::{CoCreateInstance, IStream, CLSCTX_ALL, STREAM_SEEK_SET};
 
 use crate::text;
 
@@ -14,9 +14,12 @@ const WAVE_FORMAT: GUID = GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c
 const SAMPLE_RATE: u32 = 24_000;
 const BYTES_PER_SAMPLE: u16 = 2;
 const TAIL_MILLISECONDS: u32 = 2_000;
+const TAIL_BYTES: usize =
+    (SAMPLE_RATE * BYTES_PER_SAMPLE as u32 * TAIL_MILLISECONDS / 1_000) as usize;
 
 pub(crate) struct Playback {
-    text: String,
+    // Only Guy needs text to restart a reading after a speed change.
+    pub(crate) resume_text: Option<String>,
     speech_stream: u32,
     silence_stream: u32,
     // Keep the queued input stream alive until this playback is replaced.
@@ -38,7 +41,7 @@ impl Playback {
         } else {
             0
         };
-        let remaining = from_utf16_position(&self.text, position);
+        let remaining = from_utf16_position(self.resume_text.as_deref()?, position);
         (!remaining.trim().is_empty()).then_some(remaining)
     }
 }
@@ -54,18 +57,8 @@ fn from_utf16_position(text: &str, position: usize) -> &str {
     ""
 }
 
-pub(crate) unsafe fn silence_stream() -> Result<ISpStream> {
-    let format = WAVEFORMATEX {
-        wFormatTag: 1, // Uncompressed signed 16-bit PCM.
-        nChannels: 1,
-        nSamplesPerSec: SAMPLE_RATE,
-        nAvgBytesPerSec: SAMPLE_RATE * u32::from(BYTES_PER_SAMPLE),
-        nBlockAlign: BYTES_PER_SAMPLE,
-        wBitsPerSample: 16,
-        cbSize: 0,
-    };
-    let bytes =
-        vec![0u8; (SAMPLE_RATE * u32::from(BYTES_PER_SAMPLE) * TAIL_MILLISECONDS / 1_000) as usize];
+unsafe fn silence_buffer() -> Result<IStream> {
+    let bytes = vec![0u8; TAIL_BYTES];
     let memory = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
     let mut written = 0;
     memory
@@ -82,19 +75,45 @@ pub(crate) unsafe fn silence_stream() -> Result<ISpStream> {
         ));
     }
     memory.Seek(0, STREAM_SEEK_SET, None)?;
-    let stream: ISpStream = CoCreateInstance(&SpStream, None, CLSCTX_ALL)?;
-    stream.SetBaseStream(&memory, &WAVE_FORMAT, &format)?;
-    Ok(stream)
+    Ok(memory)
 }
 
-pub(crate) unsafe fn start(engine: &ISpVoice, natural: bool, processed: &str) -> Result<Playback> {
-    let silence = silence_stream()?;
-    let (payload, mode) = if natural {
-        (processed.to_owned(), SPF_IS_NOT_XML)
-    } else {
-        (text::to_sapi_xml(processed), SPF_IS_XML)
-    };
-    let wide: Vec<u16> = payload.encode_utf16().chain(Some(0)).collect();
+#[derive(Default)]
+pub(crate) struct Silence(Option<IStream>);
+
+impl Silence {
+    unsafe fn stream(&mut self) -> Result<ISpStream> {
+        let buffer = match &mut self.0 {
+            Some(buffer) => buffer,
+            slot => slot.insert(silence_buffer()?),
+        };
+        // COM Clone shares just the bytes. Each queued tail needs its own
+        // seek pointer, even when the preceding stream is still being purged.
+        let input = buffer.Clone()?;
+        let format = WAVEFORMATEX {
+            wFormatTag: 1, // Uncompressed signed 16-bit PCM.
+            nChannels: 1,
+            nSamplesPerSec: SAMPLE_RATE,
+            nAvgBytesPerSec: SAMPLE_RATE * u32::from(BYTES_PER_SAMPLE),
+            nBlockAlign: BYTES_PER_SAMPLE,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let stream: ISpStream = CoCreateInstance(&SpStream, None, CLSCTX_ALL)?;
+        stream.SetBaseStream(&input, &WAVE_FORMAT, &format)?;
+        Ok(stream)
+    }
+}
+
+pub(crate) unsafe fn start(
+    engine: &ISpVoice,
+    natural: bool,
+    processed: &str,
+    tail: &mut Silence,
+) -> Result<Playback> {
+    let silence = tail.stream()?;
+    let mode = if natural { SPF_IS_NOT_XML } else { SPF_IS_XML };
+    let wide = text::speech_input(processed, natural);
     let mut speech_stream = 0;
     engine.Speak(
         PCWSTR(wide.as_ptr()),
@@ -110,7 +129,7 @@ pub(crate) unsafe fn start(engine: &ISpVoice, natural: bool, processed: &str) ->
         return Err(error);
     }
     Ok(Playback {
-        text: processed.to_owned(),
+        resume_text: None,
         speech_stream,
         silence_stream,
         _silence: silence,
@@ -120,6 +139,66 @@ pub(crate) unsafe fn start(engine: &ISpVoice, natural: bool, processed: &str) ->
 #[cfg(test)]
 mod tests {
     use super::from_utf16_position;
+
+    #[test]
+    fn queued_tails_have_independent_positions_and_exact_pcm_length() {
+        use super::{Silence, TAIL_BYTES};
+        use windows::Win32::System::Com::{CoInitialize, STREAM_SEEK_CUR};
+
+        unsafe {
+            CoInitialize(None).unwrap();
+            let _com = crate::ComGuard;
+            let mut cache = Silence::default();
+            let first = cache.stream().unwrap();
+            let mut pcm = vec![1u8; TAIL_BYTES + 1];
+            let mut read = 0;
+            first
+                .Read(pcm.as_mut_ptr().cast(), 64, Some(&mut read))
+                .ok()
+                .unwrap();
+            assert_eq!(read, 64);
+            let second = cache.stream().unwrap();
+            second
+                .Read(pcm.as_mut_ptr().cast(), pcm.len() as u32, Some(&mut read))
+                .ok()
+                .unwrap();
+            assert_eq!(read as usize, TAIL_BYTES);
+            assert!(pcm[..TAIL_BYTES].iter().all(|&byte| byte == 0));
+            let mut position = 0;
+            first.Seek(0, STREAM_SEEK_CUR, Some(&mut position)).unwrap();
+            assert_eq!(position, 64);
+        }
+    }
+
+    #[test]
+    fn resume_uses_only_the_current_reading_stream() {
+        use super::{Playback, Silence, SPVOICESTATUS};
+        use windows::Win32::System::Com::CoInitialize;
+
+        unsafe {
+            CoInitialize(None).unwrap();
+            let _com = crate::ComGuard;
+            let mut playback = Playback {
+                resume_text: Some("A 🦀 café next".to_owned()),
+                speech_stream: 12,
+                silence_stream: 13,
+                _silence: Silence::default().stream().unwrap(),
+            };
+            let mut status = SPVOICESTATUS {
+                ulCurrentStream: 11,
+                ulInputWordPos: 5,
+                ..Default::default()
+            };
+            assert_eq!(playback.remaining_text(&status), Some("A 🦀 café next"));
+            status.ulCurrentStream = 12;
+            assert_eq!(playback.remaining_text(&status), Some("café next"));
+            status.ulCurrentStream = 13;
+            assert_eq!(playback.remaining_text(&status), None);
+            playback.resume_text = None;
+            status.ulCurrentStream = 12;
+            assert_eq!(playback.remaining_text(&status), None);
+        }
+    }
 
     #[test]
     fn resumes_at_utf16_word_positions_without_splitting_unicode() {

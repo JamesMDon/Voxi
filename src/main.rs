@@ -11,34 +11,31 @@ use windows::Win32::Media::Speech::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod hotkeys;
+mod menu;
 mod menu_icons;
 mod natural;
 mod playback;
 mod settings;
 mod text;
+mod words;
+
+use hotkeys::{Modifier, HK_EXIT, HK_READ, HK_SPEED, HK_VOICE};
+use menu::{
+    create_context_menu, update_read_menu_item, update_setting_items, MenuGuard, ReadAction,
+    IDM_EDIT_WORDS, IDM_EXIT, IDM_FILTER_ABBREVIATIONS, IDM_FILTER_ALL, IDM_FILTER_CLEANUP,
+    IDM_FILTER_EMOJI, IDM_FILTER_NONE, IDM_FILTER_PRONUNCIATION, IDM_HOTKEYS_FIRST, IDM_NEXT_SPEED,
+    IDM_NEXT_VOICE, IDM_READ, IDM_STOP,
+};
 
 const APP_NAME: PCWSTR = w!("Voxi");
 const APP_CLASS: PCWSTR = w!("Voxi_Class");
 const APP_MUTEX: PCWSTR = w!("Local\\Voxi.SingleInstance");
 const APP_ICON_ACTIVE_ID: usize = 1;
 const APP_ICON_IDLE_ID: usize = 2;
-
-const HK_READ: i32 = 1;
-const HK_SPEED: i32 = 2;
-const HK_VOICE: i32 = 3;
-const HK_EXIT: i32 = 4;
-const HOTKEY_IDS: [i32; 4] = [HK_READ, HK_SPEED, HK_VOICE, HK_EXIT];
-
-const VK_1: u32 = 0x31;
-const VK_2: u32 = 0x32;
-const VK_3: u32 = 0x33;
-const VK_4: u32 = 0x34;
-// Unassigned virtual key, the same menu mask key AutoHotkey uses by default.
-const VK_MENU_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 struct Speed {
     rate: i32,
@@ -65,39 +62,10 @@ const WM_TRAY_ICON: u32 = WM_USER + 1;
 const ID_TRAY_ICON: u32 = 1001;
 const ID_TIMER_CHECK: usize = 1002;
 
-const IDM_READ: usize = 2000;
-const IDM_NEXT_SPEED: usize = 2001;
-const IDM_NEXT_VOICE: usize = 2002;
-const IDM_EXIT: usize = 2003;
-const IDM_STOP: usize = 2004;
-const IDM_FILTER_ALL: usize = 2005;
-const IDM_FILTER_NONE: usize = 2006;
-const IDM_FILTER_CLEANUP: usize = 2007;
-const IDM_FILTER_PRONUNCIATION: usize = 2008;
-const IDM_FILTER_ABBREVIATIONS: usize = 2009;
-const IDM_FILTER_EMOJI: usize = 2010;
-// Filters sits on top, above a separator & the Read item.
-const FILTER_MENU_POSITION: u32 = 0;
-const READ_MENU_POSITION: u32 = 2;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadAction {
-    Read,
-    Stop,
-}
-
-impl ReadAction {
-    fn menu_item(self) -> (usize, &'static str) {
-        match self {
-            Self::Read => (IDM_READ, "Alt+1 | Read"),
-            Self::Stop => (IDM_STOP, "Alt+1 | Stop"),
-        }
-    }
-}
-
 const SPRS_IS_SPEAKING: u32 = 2;
 const SPF_PURGE: u32 = 2;
 const SPEECH_START_GRACE: Duration = Duration::from_millis(750);
+const STATUS_ERROR_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum SpeechKind {
@@ -109,6 +77,7 @@ enum SpeechKind {
 #[derive(Default)]
 struct SpeechActivity {
     requested_at: Option<Instant>,
+    status_failed_at: Option<Instant>,
     observed_running: bool,
     kind: SpeechKind,
 }
@@ -116,12 +85,14 @@ struct SpeechActivity {
 impl SpeechActivity {
     fn begin(&mut self, kind: SpeechKind, now: Instant) {
         self.requested_at = Some(now);
+        self.status_failed_at = None;
         self.observed_running = false;
         self.kind = kind;
     }
 
     fn stop(&mut self) {
         self.requested_at = None;
+        self.status_failed_at = None;
         self.observed_running = false;
     }
 
@@ -141,7 +112,13 @@ impl SpeechActivity {
         }
     }
 
+    fn status_failed(&mut self, now: Instant) -> bool {
+        let since = *self.status_failed_at.get_or_insert(now);
+        now.saturating_duration_since(since) >= STATUS_ERROR_GRACE
+    }
+
     fn observe(&mut self, sapi_is_running: bool, in_tail: bool, now: Instant) -> bool {
+        self.status_failed_at = None;
         let Some(requested_at) = self.requested_at else {
             return false;
         };
@@ -174,13 +151,24 @@ struct AppState {
     voice_idx: usize,
     speed_idx: usize,
     filter_options: text::FilterOptions,
+    words: words::Words,
+    modifier: Modifier,
+    keys_registered: bool,
     speech: SpeechActivity,
     playback: Option<playback::Playback>,
-    open_menu: Option<OpenMenu>,
+    silence: playback::Silence,
+    open_menu: Option<HMENU>,
+    menu_icons: Option<menu_icons::MenuIcons>,
     idle_icon: HICON,
     active_icon: HICON,
     taskbar_created_message: u32,
     _natural_runtime: Option<natural::NaturalRuntime>,
+}
+
+impl AppState {
+    fn active_hotkeys(&self) -> Option<Modifier> {
+        self.keys_registered.then_some(self.modifier)
+    }
 }
 
 struct VoiceChoice {
@@ -188,11 +176,6 @@ struct VoiceChoice {
     _token: ISpObjectToken,
     name: String,
     natural: bool,
-}
-
-struct OpenMenu {
-    handle: HMENU,
-    icons: menu_icons::MenuIcons,
 }
 
 thread_local! {
@@ -240,16 +223,6 @@ impl Drop for InstanceGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-struct MenuGuard(HMENU);
-
-impl Drop for MenuGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyMenu(self.0);
         }
     }
 }
@@ -339,15 +312,22 @@ fn run() -> Result<()> {
             })
             .unwrap_or(0);
 
+        // Keep the tray usable even if another app claimed a shortcut.
+        let key_error = hotkeys::switch(hwnd, None, preferences.hotkeys).err();
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
                 voices,
                 voice_idx,
                 speed_idx,
                 filter_options: preferences.filters,
+                words: words::Words::default(),
+                modifier: preferences.hotkeys,
+                keys_registered: key_error.is_none(),
                 speech: SpeechActivity::default(),
                 playback: None,
+                silence: playback::Silence::default(),
                 open_menu: None,
+                menu_icons: None,
                 idle_icon,
                 active_icon,
                 taskbar_created_message,
@@ -356,22 +336,16 @@ fn run() -> Result<()> {
         });
         let _state_guard = StateGuard;
 
-        let modifiers = MOD_ALT | MOD_NOREPEAT;
-        RegisterHotKey(hwnd, HK_READ, modifiers, VK_1)?;
-        RegisterHotKey(hwnd, HK_SPEED, modifiers, VK_2)?;
-        RegisterHotKey(hwnd, HK_VOICE, modifiers, VK_3)?;
-        RegisterHotKey(hwnd, HK_EXIT, modifiers, VK_4)?;
-
-        if SetTimer(hwnd, ID_TIMER_CHECK, 100, None) == 0 {
-            return Err(Error::from_win32());
-        }
-
         with_state(|state| init_tray(hwnd, state)).transpose()?;
+        if let Some(error) = key_error {
+            show_message(Some(hwnd), "Voxi hotkeys are off",
+                &format!("{error}\n\nRight-click Voxi in the tray & choose Hotkeys to retry or change them."),
+                MB_OK | MB_ICONWARNING);
+        }
         let loop_result = message_loop();
 
-        let _ = KillTimer(hwnd, ID_TIMER_CHECK);
-        for id in HOTKEY_IDS {
-            let _ = UnregisterHotKey(hwnd, id);
+        if let Some(current) = with_state(|state| state.active_hotkeys()).flatten() {
+            hotkeys::unregister(hwnd, current);
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &get_nid(hwnd));
 
@@ -401,6 +375,23 @@ unsafe fn load_voices(
         natural_runtime = Some(runtime);
     }
 
+    // A missing or broken system voice must not prevent an already working
+    // Guy from starting.
+    match load_eva(default_rate) {
+        Ok(Some(voice)) => voices.push(voice),
+        Err(error) if voices.is_empty() => return Err(error),
+        _ => {}
+    }
+    if voices.is_empty() {
+        return Err(Error::new(
+            E_FAIL,
+            "Neither Microsoft Guy nor Microsoft Eva is available.".into(),
+        ));
+    }
+    Ok((voices, natural_runtime))
+}
+
+unsafe fn load_eva(default_rate: i32) -> Result<Option<VoiceChoice>> {
     let category: ISpObjectTokenCategory =
         CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_ALL)?;
     category.SetId(
@@ -411,28 +402,25 @@ unsafe fn load_voices(
     let mut count = 0;
     token_enum.GetCount(&mut count)?;
 
-    let mut eva = None;
+    let mut last_error = None;
     for index in 0..count {
-        let token = token_enum.Item(index)?;
-        let name = token_name(&token)?;
+        let Ok(token) = token_enum.Item(index) else {
+            continue;
+        };
+        let Ok(name) = token_name(&token) else {
+            continue;
+        };
         if name.to_lowercase().contains("eva") {
-            eva = Some((name, token));
-            break;
+            match make_system_voice(name, token, default_rate) {
+                Ok(voice) => return Ok(Some(voice)),
+                Err(error) => last_error = Some(error),
+            }
         }
     }
-
-    if let Some((name, token)) = eva {
-        voices.push(make_system_voice(name, token, default_rate)?);
+    match last_error {
+        Some(error) => Err(error),
+        None => Ok(None),
     }
-
-    if voices.is_empty() {
-        return Err(Error::new(
-            E_FAIL,
-            "Neither Microsoft Guy nor Microsoft Eva is available.".into(),
-        ));
-    }
-
-    Ok((voices, natural_runtime))
 }
 
 unsafe fn token_name(token: &ISpObjectToken) -> Result<String> {
@@ -471,29 +459,6 @@ unsafe fn message_loop() -> Result<()> {
     }
 }
 
-// RegisterHotKey swallows the 1-4 key, so the foreground app sees a bare Alt tap and
-// activates its menu bar when Alt is released. Tapping an unassigned key while Alt is
-// still held turns that into an Alt chord, which leaves the menu alone.
-fn mask_alt_menu() {
-    unsafe {
-        if GetAsyncKeyState(VK_MENU.0 as i32) >= 0 {
-            return;
-        }
-        let key = |flags| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_MENU_MASK,
-                    dwFlags: flags,
-                    ..Default::default()
-                },
-            },
-        };
-        let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -514,8 +479,14 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY => {
-            mask_alt_menu();
-            match wparam.0 as i32 {
+            let action =
+                with_state(|state| hotkeys::action(state.active_hotkeys(), wparam.0 as i32))
+                    .flatten();
+            let Some(action) = action else {
+                return LRESULT(0);
+            };
+            hotkeys::mask_alt_menu();
+            match action {
                 HK_READ => control_reading(hwnd, None),
                 HK_SPEED => cycle_speed(hwnd),
                 HK_VOICE => cycle_voice(hwnd),
@@ -554,6 +525,12 @@ unsafe extern "system" fn wnd_proc(
                 IDM_FILTER_EMOJI => {
                     set_filter_options(hwnd, |options| options.toggled(text::FilterCategory::Emoji))
                 }
+                IDM_EDIT_WORDS => edit_words(hwnd),
+                id if (IDM_HOTKEYS_FIRST..IDM_HOTKEYS_FIRST + Modifier::ALL.len())
+                    .contains(&id) =>
+                {
+                    set_hotkeys(hwnd, Modifier::ALL[id - IDM_HOTKEYS_FIRST])
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -583,6 +560,25 @@ unsafe fn check_icon_state(hwnd: HWND) {
     });
 }
 
+// Poll only while SAPI owns a queue, including its silent tail. Replacing
+// speech reuses the existing timer. A late WM_TIMER is harmless when idle.
+unsafe fn clear_playback(hwnd: HWND, state: &mut AppState) {
+    state.speech.stop();
+    if state.playback.take().is_some() {
+        let _ = KillTimer(hwnd, ID_TIMER_CHECK);
+    }
+}
+
+unsafe fn stop_playback(hwnd: HWND, state: &mut AppState) -> Result<()> {
+    if state.playback.is_some() {
+        state.voices[state.voice_idx]
+            .engine
+            .Speak(None, SPF_PURGE, None)?;
+        clear_playback(hwnd, state);
+    }
+    Ok(())
+}
+
 // The timer and controls share the same speech state. Refresh on input too, so
 // a hotkey at the speech/tail boundary does not depend on the next timer tick.
 unsafe fn refresh_speech_state(hwnd: HWND, state: &mut AppState) -> Result<Option<SPVOICESTATUS>> {
@@ -591,9 +587,17 @@ unsafe fn refresh_speech_state(hwnd: HWND, state: &mut AppState) -> Result<Optio
     }
 
     let mut status = SPVOICESTATUS::default();
-    state.voices[state.voice_idx]
-        .engine
-        .GetStatus(&mut status, std::ptr::null_mut())?;
+    let engine = &state.voices[state.voice_idx].engine;
+    if let Err(error) = engine.GetStatus(&mut status, std::ptr::null_mut()) {
+        // Tolerate a transient device error. A permanently disconnected voice
+        // must not leave the tray stuck on Stop or the timer running forever.
+        if state.speech.status_failed(Instant::now()) {
+            let _ = engine.Speak(None, SPF_PURGE, None);
+            clear_playback(hwnd, state);
+            let _ = update_tray(hwnd, state);
+        }
+        return Err(error);
+    }
     let in_tail = state
         .playback
         .as_ref()
@@ -605,7 +609,7 @@ unsafe fn refresh_speech_state(hwnd: HWND, state: &mut AppState) -> Result<Optio
     );
     // Becoming idle must not cancel or release the queued protective tail.
     if status.dwRunningState == SPRS_DONE.0 as u32 && !state.speech.is_active() {
-        state.playback = None;
+        clear_playback(hwnd, state);
     }
     if changed {
         update_tray(hwnd, state)?;
@@ -620,12 +624,7 @@ unsafe fn control_reading(hwnd: HWND, requested: Option<ReadAction>) {
         // between rendering the item and clicking it. Hotkeys and tray clicks toggle.
         let action = requested.unwrap_or_else(|| state.speech.read_action());
         if action == ReadAction::Stop {
-            state.voices[state.voice_idx]
-                .engine
-                .Speak(None, SPF_PURGE, None)
-                .map_err(|error| error.to_string())?;
-            state.speech.stop();
-            state.playback = None;
+            stop_playback(hwnd, state).map_err(|error| error.to_string())?;
             update_tray(hwnd, state).map_err(|error| error.to_string())?;
             return Ok(());
         }
@@ -635,7 +634,8 @@ unsafe fn control_reading(hwnd: HWND, requested: Option<ReadAction>) {
             return Ok(());
         };
         if !clipboard_text.trim().is_empty() {
-            speak_text_inner(hwnd, state, &clipboard_text, SpeechKind::Reading)
+            let processed = state.words.read(clipboard_text, state.filter_options);
+            speak_processed_text(hwnd, state, state.voice_idx, processed, SpeechKind::Reading)
                 .map_err(|error| error.to_string())?;
         }
         Ok(())
@@ -659,23 +659,12 @@ unsafe fn cycle_voice(hwnd: HWND) {
             return Err("No voices are available.".to_owned());
         }
 
-        state.voices[state.voice_idx]
-            .engine
-            .Speak(None, SPF_PURGE, None)
-            .map_err(|error| error.to_string())?;
-        state.speech.stop();
-        state.playback = None;
-
         let next_idx = (state.voice_idx + 1) % state.voices.len();
-        state.voice_idx = next_idx;
-        persist_settings(state);
-        state.voices[next_idx]
-            .engine
-            .SetRate(SPEEDS[state.speed_idx].rate)
+        let name = text::to_plain_text(&state.voices[next_idx].name, text::FilterOptions::ALL);
+        speak_processed_text(hwnd, state, next_idx, name, SpeechKind::Announcement)
             .map_err(|error| error.to_string())?;
-        let name = state.voices[next_idx].name.clone();
-        speak_text_inner(hwnd, state, &name, SpeechKind::Announcement)
-            .map_err(|error| error.to_string())
+        persist_settings(state);
+        Ok(())
     });
     report_action_result(hwnd, "Could not change the voice", result);
 }
@@ -701,20 +690,29 @@ unsafe fn cycle_speed(hwnd: HWND) {
             .SetRate(speed.rate)
             .map_err(|error| error.to_string())?;
         state.speed_idx = next_idx;
-        persist_settings(state);
         if reading {
             // Guy cannot change rate mid-utterance. Resume its current word;
             // Eva applies SetRate directly. Never interrupt with an announcement.
             if let Some(remaining) = remaining {
-                speak_processed_text(hwnd, state, &remaining, SpeechKind::Reading)
+                speak_processed_text(hwnd, state, state.voice_idx, remaining, SpeechKind::Reading)
                     .map_err(|error| error.to_string())?;
+            } else {
+                update_tray(hwnd, state).map_err(|error| error.to_string())?;
             }
-            Ok(())
         } else {
             // Announcements are replaceable feedback, never resumable reading.
-            speak_text_inner(hwnd, state, speed.label, SpeechKind::Announcement)
-                .map_err(|error| error.to_string())
+            let label = text::to_plain_text(speed.label, text::FilterOptions::ALL);
+            speak_processed_text(
+                hwnd,
+                state,
+                state.voice_idx,
+                label,
+                SpeechKind::Announcement,
+            )
+            .map_err(|error| error.to_string())?;
         }
+        persist_settings(state);
+        Ok(())
     });
     report_action_result(hwnd, "Could not change the speech speed", result);
 }
@@ -727,6 +725,43 @@ fn set_filter_options(hwnd: HWND, change: impl FnOnce(text::FilterOptions) -> te
     report_action_result(hwnd, "Could not save the text filters", result);
 }
 
+unsafe fn set_hotkeys(hwnd: HWND, next: Modifier) {
+    let result = with_state(|state| {
+        hotkeys::switch(hwnd, state.active_hotkeys(), next)?;
+        state.modifier = next;
+        state.keys_registered = true;
+        save_settings(state).map_err(|error| {
+            format!("The new hotkeys work for this session but could not be saved.\n\n{error}")
+        })
+    });
+    report_action_result(hwnd, "Voxi hotkeys", result);
+}
+
+unsafe fn edit_words(hwnd: HWND) {
+    use std::os::windows::ffi::OsStrExt;
+    // ShellExecute can pump messages. Release the state borrow first.
+    let Some(file) = with_state(|state| state.words.ensure_file()) else {
+        return;
+    };
+    let result = file.map_err(|error| error.to_string()).and_then(|path| {
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let opened = ShellExecuteW(
+            hwnd,
+            w!("open"),
+            PCWSTR(file.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+        if opened.0 > 32 {
+            Ok(())
+        } else {
+            Err(format!("Open {} in a text editor.", path.display()))
+        }
+    });
+    report_action_result(hwnd, "Could not open your pronunciations", Some(result));
+}
+
 fn save_settings(state: &AppState) -> std::result::Result<(), String> {
     settings::save(&settings::AppSettings {
         voice_name: state
@@ -735,6 +770,7 @@ fn save_settings(state: &AppState) -> std::result::Result<(), String> {
             .map(|voice| voice.name.clone()),
         speed: SPEEDS[state.speed_idx].rate,
         filters: state.filter_options,
+        hotkeys: state.modifier,
     })
     .map_err(|error| error.to_string())
 }
@@ -745,86 +781,101 @@ fn persist_settings(state: &AppState) {
     let _ = save_settings(state);
 }
 
-unsafe fn speak_text_inner(
+unsafe fn queue_speech(
     hwnd: HWND,
     state: &mut AppState,
-    value: &str,
-    kind: SpeechKind,
-) -> Result<()> {
-    // Announcements (voice & speed names) always use All so they stay natural.
-    let options = match kind {
-        SpeechKind::Reading => state.filter_options,
-        SpeechKind::Announcement => text::FilterOptions::ALL,
-    };
-    let processed = text::to_plain_text(value, options);
-    if processed.trim().is_empty() {
-        return Ok(());
+    target: usize,
+    processed: &str,
+) -> Result<(usize, playback::Playback)> {
+    let switching = target != state.voice_idx;
+    if switching {
+        // Validate the new voice before interrupting the existing reading.
+        state.voices[target]
+            .engine
+            .SetRate(SPEEDS[state.speed_idx].rate)?;
+        stop_playback(hwnd, state)?;
     }
-    speak_processed_text(hwnd, state, &processed, kind)
+    let voice = &state.voices[target];
+    let error = match playback::start(&voice.engine, voice.natural, processed, &mut state.silence) {
+        Ok(playback) => return Ok((target, playback)),
+        Err(error) if !voice.natural => return Err(error),
+        Err(error) => error,
+    };
+
+    let Some(fallback) = state.voices.iter().position(|voice| !voice.natural) else {
+        return Err(error);
+    };
+    // Guy may still have an older reading queued if the new request failed.
+    state.voices[fallback]
+        .engine
+        .SetRate(SPEEDS[state.speed_idx].rate)?;
+    stop_playback(hwnd, state)?;
+    let voice = &state.voices[fallback];
+    // When a voice switch failed, announce the voice actually in use.
+    let announcement;
+    let text = if switching {
+        announcement = text::to_plain_text(&voice.name, text::FilterOptions::ALL);
+        &announcement
+    } else {
+        processed
+    };
+    let playback = playback::start(&voice.engine, false, text, &mut state.silence)?;
+    Ok((fallback, playback))
 }
 
 unsafe fn speak_processed_text(
     hwnd: HWND,
     state: &mut AppState,
-    processed: &str,
+    target: usize,
+    processed: String,
     kind: SpeechKind,
 ) -> Result<()> {
-    let choice = &state.voices[state.voice_idx];
-    let result = playback::start(&choice.engine, choice.natural, processed);
-    let playback = match result {
-        Ok(playback) => playback,
+    if processed.trim().is_empty() {
+        return Ok(());
+    }
+    let (selected, mut playback) = match queue_speech(hwnd, state, target, &processed) {
+        Ok(queued) => queued,
         Err(error) => {
-            if !state.voices[state.voice_idx].natural {
-                return Err(error);
-            }
-
-            let Some(fallback_idx) = state.voices.iter().position(|voice| !voice.natural) else {
-                return Err(error);
-            };
-            state.voice_idx = fallback_idx;
-            state.voices[fallback_idx]
-                .engine
-                .SetRate(SPEEDS[state.speed_idx].rate)?;
-            playback::start(&state.voices[fallback_idx].engine, false, processed)?
+            // A voice change may already have stopped the old queue.
+            let _ = update_tray(hwnd, state);
+            return Err(error);
         }
     };
-
+    if state.playback.is_none() && SetTimer(hwnd, ID_TIMER_CHECK, 100, None) == 0 {
+        let error = Error::from_win32();
+        let _ = state.voices[selected].engine.Speak(None, SPF_PURGE, None);
+        let _ = update_tray(hwnd, state);
+        return Err(error);
+    }
+    if kind == SpeechKind::Reading && state.voices[selected].natural {
+        playback.resume_text = Some(processed);
+    }
+    state.voice_idx = selected;
     state.playback = Some(playback);
     state.speech.begin(kind, Instant::now());
     update_tray(hwnd, state)
 }
 
 unsafe fn update_tray(hwnd: HWND, state: &AppState) -> Result<()> {
-    if let Some(menu) = &state.open_menu {
-        update_read_menu_item(menu.handle, state.speech.read_action(), &menu.icons)?;
+    if let (Some(menu), Some(icons)) = (state.open_menu, &state.menu_icons) {
+        update_read_menu_item(
+            menu,
+            state.speech.read_action(),
+            icons,
+            state.active_hotkeys(),
+        )?;
+        update_setting_items(
+            menu,
+            SPEEDS[state.speed_idx].label,
+            &state.voices[state.voice_idx].name,
+            state.active_hotkeys(),
+        )?;
         let _ = DrawMenuBar(hwnd);
     }
     let mut nid = get_nid(hwnd);
     nid.uFlags = NIF_ICON | NIF_TIP;
     apply_tray_appearance(&mut nid, state);
     Shell_NotifyIconW(NIM_MODIFY, &nid).ok()
-}
-
-unsafe fn update_read_menu_item(
-    menu: HMENU,
-    action: ReadAction,
-    icons: &menu_icons::MenuIcons,
-) -> Result<()> {
-    let (command, label) = action.menu_item();
-    let mut text = wide_null(label);
-    SetMenuItemInfoW(
-        menu,
-        READ_MENU_POSITION,
-        true,
-        &MENUITEMINFOW {
-            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-            fMask: MIIM_STRING | MIIM_ID | MIIM_BITMAP,
-            wID: command as u32,
-            dwTypeData: PWSTR(text.as_mut_ptr()),
-            hbmpItem: icons.read_bitmap(action == ReadAction::Stop),
-            ..Default::default()
-        },
-    )
 }
 
 unsafe fn init_tray(hwnd: HWND, state: &AppState) -> Result<()> {
@@ -841,12 +892,14 @@ fn apply_tray_appearance(nid: &mut NOTIFYICONDATAW, state: &AppState) {
     } else {
         state.idle_icon
     };
-    let tip = if state.speech.is_active() {
-        "Voxi: speaking"
+    let status = if state.speech.is_active() {
+        "Speaking"
     } else {
-        "Voxi: ready"
+        "Ready"
     };
-    set_tray_tip(nid, tip);
+    let voice = &state.voices[state.voice_idx].name;
+    let speed = SPEEDS[state.speed_idx].label;
+    set_tray_tip(nid, &format!("Voxi · {status}\n{voice} · {speed}"));
 }
 
 fn set_tray_tip(nid: &mut NOTIFYICONDATAW, tip: &str) {
@@ -872,79 +925,36 @@ fn get_nid(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 unsafe fn show_context_menu(hwnd: HWND) -> Result<()> {
-    let menu = MenuGuard(CreatePopupMenu()?);
-    let (voice_name, speed, read_action, filter_options) = with_state(|state| {
-        let _ = refresh_speech_state(hwnd, state);
-        let voice_name = state
-            .voices
-            .get(state.voice_idx)
-            .map(|voice| voice.name.clone())
-            .unwrap_or_else(|| "Default".to_owned());
-        (
-            voice_name.replace('&', "&&"),
-            SPEEDS[state.speed_idx].label,
-            state.speech.read_action(),
-            state.filter_options,
-        )
-    })
-    .unwrap_or_else(|| {
-        (
-            "Unavailable".to_owned(),
-            SPEEDS[DEFAULT_SPEED_IDX].label,
-            ReadAction::Read,
-            text::FilterOptions::ALL,
-        )
-    });
-    let (read_command, read_label) = read_action.menu_item();
-    let speak_wide = wide_null(read_label);
-    let speed_wide = wide_null(&format!("Alt+2 | {speed}"));
-    let voice_wide = wide_null(&format!("Alt+3 | {voice_name}"));
-    let filter_wide = wide_null(&format!("Filters | {}", filter_options.label()));
-    let exit_wide = wide_null("Alt+4 | Exit");
-
-    // Once appended, the submenu belongs to the parent menu and is destroyed with it.
-    let filter_menu = create_filter_menu(filter_options)?;
-    if let Err(error) = AppendMenuW(
-        menu.0,
-        MF_POPUP,
-        filter_menu.0 as usize,
-        PCWSTR(filter_wide.as_ptr()),
-    ) {
-        let _ = DestroyMenu(filter_menu);
-        return Err(error);
-    }
-    AppendMenuW(menu.0, MF_SEPARATOR, 0, None)?;
-    AppendMenuW(menu.0, MF_STRING, read_command, PCWSTR(speak_wide.as_ptr()))?;
-    AppendMenuW(
-        menu.0,
-        MF_STRING,
-        IDM_NEXT_SPEED,
-        PCWSTR(speed_wide.as_ptr()),
-    )?;
-    AppendMenuW(
-        menu.0,
-        MF_STRING,
-        IDM_NEXT_VOICE,
-        PCWSTR(voice_wide.as_ptr()),
-    )?;
-    AppendMenuW(menu.0, MF_STRING, IDM_EXIT, PCWSTR(exit_wide.as_ptr()))?;
-
-    let menu_icons = menu_icons::MenuIcons::install(
-        menu.0,
-        [read_command, IDM_NEXT_SPEED, IDM_NEXT_VOICE, IDM_EXIT],
-        Some(FILTER_MENU_POSITION),
-    )?;
-    update_read_menu_item(menu.0, read_action, &menu_icons)?;
-
     let mut point = POINT::default();
     GetCursorPos(&mut point)?;
+    let menu = with_state(|state| -> Result<Option<MenuGuard>> {
+        if state.open_menu.is_some() {
+            return Ok(None);
+        }
+        let _ = refresh_speech_state(hwnd, state);
+        // Rasterize once on first use. Keep the GDI handles alive until every
+        // menu referencing them has been destroyed.
+        let keys = state.active_hotkeys();
+        let icons = match &mut state.menu_icons {
+            Some(icons) => icons,
+            slot => slot.insert(menu_icons::MenuIcons::new()?),
+        };
+        let menu = create_context_menu(
+            icons,
+            state.speech.read_action(),
+            SPEEDS[state.speed_idx].label,
+            &state.voices[state.voice_idx].name,
+            state.filter_options,
+            keys,
+        )?;
+        state.open_menu = Some(menu.0);
+        Ok(Some(menu))
+    })
+    .transpose()?
+    .flatten();
+    let Some(menu) = menu else { return Ok(()) };
+    // TrackPopupMenu pumps messages. Release the state borrow first.
     let _ = SetForegroundWindow(hwnd);
-    with_state(|state| {
-        state.open_menu = Some(OpenMenu {
-            handle: menu.0,
-            icons: menu_icons,
-        })
-    });
     let command = TrackPopupMenu(
         menu.0,
         TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -962,79 +972,6 @@ unsafe fn show_context_menu(hwnd: HWND) -> Result<()> {
     }
     PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0))?;
     Ok(())
-}
-
-unsafe fn create_filter_menu(options: text::FilterOptions) -> Result<HMENU> {
-    let menu = CreatePopupMenu()?;
-    // Categories toggle with checkmarks; the None & All presets use radio dots.
-    let items = [
-        (
-            IDM_FILTER_CLEANUP,
-            "Cleanup",
-            options.is_enabled(text::FilterCategory::Cleanup),
-            false,
-        ),
-        (
-            IDM_FILTER_PRONUNCIATION,
-            "Pronunciation",
-            options.is_enabled(text::FilterCategory::Pronunciation),
-            false,
-        ),
-        (
-            IDM_FILTER_ABBREVIATIONS,
-            "Acronyms",
-            options.is_enabled(text::FilterCategory::Abbreviations),
-            false,
-        ),
-        (
-            IDM_FILTER_EMOJI,
-            "Emoji",
-            options.is_enabled(text::FilterCategory::Emoji),
-            false,
-        ),
-        (0, "", false, false),
-        (
-            IDM_FILTER_NONE,
-            "None",
-            options == text::FilterOptions::NONE,
-            true,
-        ),
-        (
-            IDM_FILTER_ALL,
-            "All",
-            options == text::FilterOptions::ALL,
-            true,
-        ),
-    ];
-    for (id, label, checked, radio) in items {
-        let label = wide_null(label);
-        let flags = match (id, checked) {
-            (0, _) => MF_SEPARATOR,
-            (_, true) => MF_STRING | MF_CHECKED,
-            (_, false) => MF_STRING,
-        };
-        let result = AppendMenuW(menu, flags, id, PCWSTR(label.as_ptr())).and_then(|()| {
-            if !radio {
-                return Ok(());
-            }
-            SetMenuItemInfoW(
-                menu,
-                id as u32,
-                false,
-                &MENUITEMINFOW {
-                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                    fMask: MIIM_FTYPE,
-                    fType: MFT_RADIOCHECK,
-                    ..Default::default()
-                },
-            )
-        });
-        if let Err(error) = result {
-            let _ = DestroyMenu(menu);
-            return Err(error);
-        }
-    }
-    Ok(menu)
 }
 
 fn friendly_voice_name(full_name: &str) -> String {
@@ -1110,6 +1047,22 @@ mod tests {
         SPEECH_START_GRACE,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_continuous_status_failures_expire_a_queue() {
+        let start = Instant::now();
+        let later = start + super::STATUS_ERROR_GRACE;
+        let mut activity = SpeechActivity::default();
+        activity.begin(SpeechKind::Reading, start);
+        assert!(!activity.status_failed(start));
+        assert!(!activity.observe(true, false, later));
+        assert!(!activity.status_failed(later));
+        assert!(activity.status_failed(later + super::STATUS_ERROR_GRACE));
+        activity.begin(SpeechKind::Reading, later + super::STATUS_ERROR_GRACE);
+        assert!(!activity.status_failed(later + super::STATUS_ERROR_GRACE));
+        assert!(activity.observe(true, true, later + super::STATUS_ERROR_GRACE));
+        assert!(!activity.status_failed(later + super::STATUS_ERROR_GRACE));
+    }
 
     #[test]
     fn pending_speech_does_not_immediately_return_to_idle() {
@@ -1208,95 +1161,6 @@ mod tests {
         assert_eq!(activity.read_action(), ReadAction::Stop);
         activity.stop();
         assert_eq!(activity.read_action(), ReadAction::Read);
-    }
-
-    #[test]
-    fn native_menu_updates_label_command_and_icon_together() {
-        use super::{
-            menu_icons, update_read_menu_item, wide_null, MenuGuard, IDM_EXIT, IDM_NEXT_SPEED,
-            IDM_NEXT_VOICE, READ_MENU_POSITION,
-        };
-        use windows::core::{PCWSTR, PWSTR};
-        use windows::Win32::UI::WindowsAndMessaging::*;
-
-        unsafe {
-            let menu = MenuGuard(CreatePopupMenu().unwrap());
-            let ids = [
-                ReadAction::Read.menu_item().0,
-                IDM_NEXT_SPEED,
-                IDM_NEXT_VOICE,
-                IDM_EXIT,
-            ];
-            let label = wide_null("Test");
-            // Mirror the tray menu: Filters & a separator sit above Read.
-            AppendMenuW(menu.0, MF_STRING, 1, PCWSTR(label.as_ptr())).unwrap();
-            AppendMenuW(menu.0, MF_SEPARATOR, 0, None).unwrap();
-            for id in ids {
-                AppendMenuW(menu.0, MF_STRING, id, PCWSTR(label.as_ptr())).unwrap();
-            }
-            let icons = menu_icons::MenuIcons::install(menu.0, ids, None).unwrap();
-            let mut original = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_BITMAP,
-                ..Default::default()
-            };
-            GetMenuItemInfoW(menu.0, READ_MENU_POSITION, true, &mut original).unwrap();
-            assert_ne!(original.hbmpItem.0, 0);
-            assert_ne!(icons.read_bitmap(true), original.hbmpItem);
-            for action in [ReadAction::Stop, ReadAction::Read, ReadAction::Stop] {
-                update_read_menu_item(menu.0, action, &icons).unwrap();
-                let mut text = [0u16; 64];
-                let mut item = MENUITEMINFOW {
-                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                    fMask: MIIM_STRING | MIIM_ID | MIIM_BITMAP,
-                    dwTypeData: PWSTR(text.as_mut_ptr()),
-                    cch: text.len() as u32,
-                    ..Default::default()
-                };
-                GetMenuItemInfoW(menu.0, READ_MENU_POSITION, true, &mut item).unwrap();
-                assert_eq!(item.wID as usize, action.menu_item().0);
-                assert_eq!(
-                    String::from_utf16_lossy(&text[..item.cch as usize]),
-                    action.menu_item().1
-                );
-                assert_eq!(item.hbmpItem, icons.read_bitmap(action == ReadAction::Stop));
-            }
-        }
-    }
-
-    #[test]
-    fn filter_menu_lists_presets_and_categories_with_checks() {
-        use super::{
-            create_filter_menu, IDM_FILTER_ALL, IDM_FILTER_CLEANUP, IDM_FILTER_EMOJI,
-            IDM_FILTER_NONE,
-        };
-        use crate::text::{FilterCategory, FilterOptions};
-        use windows::Win32::UI::WindowsAndMessaging::*;
-
-        unsafe {
-            let custom = FilterOptions::ALL.toggled(FilterCategory::Emoji);
-            let menu = create_filter_menu(custom).unwrap();
-            assert_eq!(GetMenuItemCount(menu), 7);
-            let checked =
-                |id: usize| GetMenuState(menu, id as u32, MF_BYCOMMAND) & MF_CHECKED.0 != 0;
-            assert!(!checked(IDM_FILTER_ALL));
-            assert!(!checked(IDM_FILTER_NONE));
-            assert!(!checked(IDM_FILTER_EMOJI));
-            assert_eq!(GetMenuItemID(menu, 0) as usize, IDM_FILTER_CLEANUP);
-            assert_eq!(GetMenuItemID(menu, 6) as usize, IDM_FILTER_ALL);
-            DestroyMenu(menu).unwrap();
-
-            let menu = create_filter_menu(FilterOptions::ALL).unwrap();
-            let mut item = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_FTYPE | MIIM_STATE,
-                ..Default::default()
-            };
-            GetMenuItemInfoW(menu, IDM_FILTER_ALL as u32, false, &mut item).unwrap();
-            assert_ne!(item.fType & MFT_RADIOCHECK, MENU_ITEM_TYPE(0));
-            assert_ne!(item.fState & MFS_CHECKED, MENU_ITEM_STATE(0));
-            DestroyMenu(menu).unwrap();
-        }
     }
 
     #[test]
