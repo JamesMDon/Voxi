@@ -26,7 +26,7 @@ New-Item -ItemType Directory -Path $stagingPath | Out-Null
 
 try {
     Copy-Item -LiteralPath $executable -Destination $stagingPath
-    foreach ($file in @('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+    foreach ($file in @('README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot $file) -Destination $stagingPath
     }
     foreach ($directory in @('scripts', 'assets', 'licenses')) {
