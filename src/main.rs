@@ -20,6 +20,8 @@ mod menu_icons;
 mod natural;
 mod playback;
 mod settings;
+mod voice;
+use voice::VoiceChoice;
 mod text;
 mod words;
 
@@ -62,8 +64,6 @@ const WM_TRAY_ICON: u32 = WM_USER + 1;
 const ID_TRAY_ICON: u32 = 1001;
 const ID_TIMER_CHECK: usize = 1002;
 
-const SPRS_IS_SPEAKING: u32 = 2;
-const SPF_PURGE: u32 = 2;
 const SPEECH_START_GRACE: Duration = Duration::from_millis(750);
 const STATUS_ERROR_GRACE: Duration = Duration::from_secs(2);
 
@@ -169,13 +169,6 @@ impl AppState {
     fn active_hotkeys(&self) -> Option<Modifier> {
         self.keys_registered.then_some(self.modifier)
     }
-}
-
-struct VoiceChoice {
-    engine: ISpVoice,
-    _token: ISpObjectToken,
-    name: String,
-    natural: bool,
 }
 
 thread_local! {
@@ -337,6 +330,7 @@ fn run() -> Result<()> {
         let _state_guard = StateGuard;
 
         with_state(|state| init_tray(hwnd, state)).transpose()?;
+        with_state(|state| state.voices[state.voice_idx].prewarm());
         if let Some(error) = key_error {
             show_message(Some(hwnd), "Voxi hotkeys are off",
                 &format!("{error}\n\nRight-click Voxi in the tray & choose Hotkeys to retry or change them."),
@@ -359,20 +353,11 @@ unsafe fn load_voices(
     let mut voices = Vec::with_capacity(2);
     let mut natural_runtime = None;
 
-    if let Ok(Some(voice)) = natural::load_guy(default_rate) {
-        let natural::NaturalVoice {
-            engine,
-            token,
-            runtime,
-            ..
-        } = voice;
-        voices.push(VoiceChoice {
-            engine,
-            _token: token,
-            name: "Guy".to_owned(),
-            natural: true,
-        });
-        natural_runtime = Some(runtime);
+    if let Ok(Some(voice)) = natural::load_guy() {
+        if let Ok(guy) = VoiceChoice::new("Guy".to_owned(), voice.token, default_rate, true) {
+            voices.push(guy);
+            natural_runtime = Some(voice.runtime);
+        }
     }
 
     // A missing or broken system voice must not prevent an already working
@@ -411,7 +396,7 @@ unsafe fn load_eva(default_rate: i32) -> Result<Option<VoiceChoice>> {
             continue;
         };
         if name.to_lowercase().contains("eva") {
-            match make_system_voice(name, token, default_rate) {
+            match VoiceChoice::new(friendly_voice_name(&name), token, default_rate, false) {
                 Ok(voice) => return Ok(Some(voice)),
                 Err(error) => last_error = Some(error),
             }
@@ -424,24 +409,13 @@ unsafe fn load_eva(default_rate: i32) -> Result<Option<VoiceChoice>> {
 }
 
 unsafe fn token_name(token: &ISpObjectToken) -> Result<String> {
-    let value = token.GetStringValue(None)?;
+    take_sapi_string(token.GetStringValue(None)?)
+}
+
+unsafe fn take_sapi_string(value: PWSTR) -> Result<String> {
     let name = value.to_string();
     CoTaskMemFree(Some(value.as_ptr().cast()));
     Ok(name?)
-}
-
-unsafe fn make_system_voice(name: String, token: ISpObjectToken, rate: i32) -> Result<VoiceChoice> {
-    let engine: ISpVoice = CoCreateInstance(&SpVoice, None, CLSCTX_ALL)?;
-    let audio: ISpAudio = CoCreateInstance(&SpMMAudioOut, None, CLSCTX_ALL)?;
-    engine.SetOutput(&audio, true)?;
-    engine.SetVoice(&token)?;
-    engine.SetRate(rate)?;
-    Ok(VoiceChoice {
-        engine,
-        _token: token,
-        name: friendly_voice_name(&name),
-        natural: false,
-    })
 }
 
 unsafe fn message_loop() -> Result<()> {
@@ -571,44 +545,55 @@ unsafe fn clear_playback(hwnd: HWND, state: &mut AppState) {
 
 unsafe fn stop_playback(hwnd: HWND, state: &mut AppState) -> Result<()> {
     if state.playback.is_some() {
-        state.voices[state.voice_idx]
-            .engine
-            .Speak(None, SPF_PURGE, None)?;
+        let result = state.voices[state.voice_idx].purge();
         clear_playback(hwnd, state);
+        if let Err(error) = result {
+            let _ = update_tray(hwnd, state);
+            return Err(error);
+        }
     }
     Ok(())
+}
+
+// Do not replay clipboard text automatically on a different device.
+// Reopen the output from the retained token on the next explicit action.
+unsafe fn discard_output(hwnd: HWND, state: &mut AppState) {
+    let _ = stop_playback(hwnd, state);
+    state.voices[state.voice_idx].disconnect();
+    let _ = update_tray(hwnd, state);
 }
 
 // The timer and controls share the same speech state. Refresh on input too, so
 // a hotkey at the speech/tail boundary does not depend on the next timer tick.
 unsafe fn refresh_speech_state(hwnd: HWND, state: &mut AppState) -> Result<Option<SPVOICESTATUS>> {
-    if state.playback.is_none() && !state.speech.is_active() {
+    use playback::Phase;
+    let Some(playback) = &mut state.playback else {
         return Ok(None);
-    }
+    };
 
     let mut status = SPVOICESTATUS::default();
-    let engine = &state.voices[state.voice_idx].engine;
+    let engine = state.voices[state.voice_idx].active()?;
+    let now = Instant::now();
     if let Err(error) = engine.GetStatus(&mut status, std::ptr::null_mut()) {
-        // Tolerate a transient device error. A permanently disconnected voice
-        // must not leave the tray stuck on Stop or the timer running forever.
-        if state.speech.status_failed(Instant::now()) {
-            let _ = engine.Speak(None, SPF_PURGE, None);
-            clear_playback(hwnd, state);
-            let _ = update_tray(hwnd, state);
+        if state.speech.status_failed(now) {
+            discard_output(hwnd, state);
         }
         return Err(error);
     }
-    let in_tail = state
-        .playback
-        .as_ref()
-        .is_some_and(|playback| playback.is_in_tail(&status));
-    let changed = state.speech.observe(
-        status.dwRunningState == SPRS_IS_SPEAKING,
-        in_tail,
-        Instant::now(),
-    );
+    let phase = playback.phase(&status, now);
+    if phase == Phase::Failed {
+        discard_output(hwnd, state);
+        return Ok(None);
+    }
+    state.speech.status_failed_at = None;
+    if phase == Phase::Waiting {
+        return Ok(Some(status));
+    }
+    let changed = state
+        .speech
+        .observe(phase == Phase::Speaking, playback.is_in_tail(&status), now);
     // Becoming idle must not cancel or release the queued protective tail.
-    if status.dwRunningState == SPRS_DONE.0 as u32 && !state.speech.is_active() {
+    if phase == Phase::Done && !state.speech.is_active() {
         clear_playback(hwnd, state);
     }
     if changed {
@@ -619,7 +604,16 @@ unsafe fn refresh_speech_state(hwnd: HWND, state: &mut AppState) -> Result<Optio
 
 unsafe fn control_reading(hwnd: HWND, requested: Option<ReadAction>) {
     let result = with_state(|state| -> std::result::Result<(), String> {
-        let _ = refresh_speech_state(hwnd, state);
+        let was_playing = state.speech.is_active();
+        let refreshed = refresh_speech_state(hwnd, state);
+        // A device failure discovered by Stop must not turn into a fresh read.
+        if requested.is_none()
+            && was_playing
+            && state.playback.is_none()
+            && !matches!(refreshed, Ok(Some(_)))
+        {
+            return Ok(());
+        }
         // Menu commands retain their displayed intent even if speech finishes
         // between rendering the item and clicking it. Hotkeys and tray clicks toggle.
         let action = requested.unwrap_or_else(|| state.speech.read_action());
@@ -686,8 +680,8 @@ unsafe fn cycle_speed(hwnd: HWND) {
         let next_idx = (state.speed_idx + 1) % SPEEDS.len();
         let speed = &SPEEDS[next_idx];
         state.voices[state.voice_idx]
-            .engine
-            .SetRate(speed.rate)
+            .prepare(speed.rate)
+            .and_then(|engine| engine.SetRate(speed.rate))
             .map_err(|error| error.to_string())?;
         state.speed_idx = next_idx;
         if reading {
@@ -787,16 +781,20 @@ unsafe fn queue_speech(
     target: usize,
     processed: &str,
 ) -> Result<(usize, playback::Playback)> {
+    let rate = SPEEDS[state.speed_idx].rate;
     let switching = target != state.voice_idx;
     if switching {
         // Validate the new voice before interrupting the existing reading.
-        state.voices[target]
-            .engine
-            .SetRate(SPEEDS[state.speed_idx].rate)?;
+        state.voices[target].prepare(rate)?.SetRate(rate)?;
         stop_playback(hwnd, state)?;
     }
-    let voice = &state.voices[target];
-    let error = match playback::start(&voice.engine, voice.natural, processed, &mut state.silence) {
+    let voice = &mut state.voices[target];
+    let error = match voice.start(
+        processed,
+        rate,
+        &mut state.silence,
+        state.playback.is_none(),
+    ) {
         Ok(playback) => return Ok((target, playback)),
         Err(error) if !voice.natural => return Err(error),
         Err(error) => error,
@@ -806,11 +804,9 @@ unsafe fn queue_speech(
         return Err(error);
     };
     // Guy may still have an older reading queued if the new request failed.
-    state.voices[fallback]
-        .engine
-        .SetRate(SPEEDS[state.speed_idx].rate)?;
+    state.voices[fallback].prepare(rate)?.SetRate(rate)?;
     stop_playback(hwnd, state)?;
-    let voice = &state.voices[fallback];
+    let voice = &mut state.voices[fallback];
     // When a voice switch failed, announce the voice actually in use.
     let announcement;
     let text = if switching {
@@ -819,7 +815,7 @@ unsafe fn queue_speech(
     } else {
         processed
     };
-    let playback = playback::start(&voice.engine, false, text, &mut state.silence)?;
+    let playback = voice.start(text, rate, &mut state.silence, true)?;
     Ok((fallback, playback))
 }
 
@@ -843,7 +839,7 @@ unsafe fn speak_processed_text(
     };
     if state.playback.is_none() && SetTimer(hwnd, ID_TIMER_CHECK, 100, None) == 0 {
         let error = Error::from_win32();
-        let _ = state.voices[selected].engine.Speak(None, SPF_PURGE, None);
+        let _ = state.voices[selected].purge();
         let _ = update_tray(hwnd, state);
         return Err(error);
     }

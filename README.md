@@ -31,7 +31,9 @@ Choose **Hotkeys** to switch the modifier to `Ctrl+Alt` or `Ctrl+Shift`. The num
 
 Speed changes keep your place. Eva changes speed directly. Guy restarts at the current word & may repeat it. New speed announcements replace previous ones.
 
-Voxi queues two seconds of silent PCM on the same output to reduce clipped Bluetooth endings. Results depend on your device & driver. During silence the icon shows Ready, so you can start a new reading immediately. Polling stops when the queue finishes or you stop playback.
+Voxi queues two seconds of silence to reduce clipped Bluetooth endings. If the output rejects that silence, the reading keeps playing. The icon shows Ready during silence. Polling stops when the queue finishes or you stop playback.
+
+If a device disconnects, reconnect it or select the desired output in Windows, then press Read. Voxi can reopen a failed output on request. It won't automatically replay a reading on another device.
 
 ## Filters
 
@@ -66,7 +68,9 @@ cargo build --release --locked
 
 The executable is written to `target/release/Voxi.exe`.
 
-Voxi prewarms Guy when `runtime/natural` is installed beside `Voxi.exe`. It uses registration-free COM activation. Guy is the default. Voxi falls back to Eva when available if Guy cannot initialize or rejects a reading.
+Guy is the default. Voxi enables the tray & shortcuts before warming Guy in the background. An early read cancels the muted warmup. If Guy cannot initialize or rejects a reading, Voxi can fall back to Eva.
+
+Voxi uses registration-free COM activation & accepts only a confirmed local Guy voice. During enumeration it uses a temporary offline configuration. Setup & cleanup are transactional. Voxi leaves existing or modified adapter settings alone.
 
 To add Guy to the release build, run this from the repository root.
 
