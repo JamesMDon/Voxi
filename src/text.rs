@@ -168,21 +168,71 @@ fn expand_multiplication(text: &str) -> Cow<'_, str> {
     })
 }
 
-fn markdown_text(text: &str) -> String {
-    // Entities were already decoded once. Protect remaining ampersands from a
-    // second decode by the Markdown parser, including inside code/HTML events.
-    let protected = if text.contains('&') {
-        Cow::Owned(text.replace('&', "&amp;"))
-    } else {
-        Cow::Borrowed(text)
+// Markdown normally discards cells beyond the header width. For speech, keep
+// the whole row, including unescaped pipes inside code such as `x || y`.
+fn append_wide_row(result: &mut String, row: &str) {
+    let mut cell = String::new();
+    let mut finish_cell = |cell: &mut String| {
+        if !cell.trim().is_empty() {
+            result.push_str(cell.trim());
+            result.push_str(", ");
+        }
+        cell.clear();
     };
-    let mut result = String::with_capacity(text.len());
-    let mut cell_start = 0;
-    for event in Parser::new_ext(&protected, Options::ENABLE_TABLES) {
+    for (event, range) in Parser::new(row).into_offset_iter() {
         match event {
+            Event::Text(value) if !row[range.clone()].contains('|') => cell.push_str(&value),
+            Event::Text(value) => {
+                // An escaped pipe can start a text event which also contains
+                // the rest of the row. Only that first pipe is literal.
+                let mut value = value.as_ref();
+                if row[..range.start].ends_with('\\') && value.starts_with('|') {
+                    cell.push('|');
+                    value = &value[1..];
+                }
+                for (i, part) in value.split('|').enumerate() {
+                    if i != 0 {
+                        finish_cell(&mut cell);
+                    }
+                    cell.push_str(part);
+                }
+            }
+            Event::Code(value) | Event::Html(value) | Event::InlineHtml(value) => {
+                cell.push_str(&html_escape::decode_html_entities(&value));
+            }
+            _ => {}
+        }
+    }
+    finish_cell(&mut cell);
+}
+
+fn markdown_text(text: &str) -> String {
+    let protected = protect_markdown(text);
+    let mut result = String::with_capacity(text.len());
+    let mut row_start = 0;
+    let mut cell_start = 0;
+    let mut cell_end = 0;
+    for (event, range) in Parser::new_ext(&protected, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::TableHead | Tag::TableRow) => {
+                row_start = result.len();
+                cell_end = range.start;
+            }
             Event::Start(Tag::TableCell) => cell_start = result.len(),
-            Event::End(TagEnd::TableCell) if result.len() > cell_start => result.push_str(", "),
+            Event::End(TagEnd::TableCell) => {
+                cell_end = range.end;
+                if result.len() > cell_start {
+                    result.push_str(", ");
+                }
+            }
             Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                if !protected[cell_end..range.end]
+                    .trim_matches([' ', '|', '\r', '\n'])
+                    .is_empty()
+                {
+                    result.truncate(row_start);
+                    append_wide_row(&mut result, &protected[range]);
+                }
                 if result.ends_with(", ") {
                     result.truncate(result.len() - 2);
                 }
@@ -223,31 +273,40 @@ fn is_alignment_row(line: &str) -> bool {
     })
 }
 
-fn clean_pipe_text(text: String) -> String {
-    // Leave an intentional standalone :| intact. A colon next to a pipe
-    // inside a token (e.g. a copied field boundary) isn't an emoticon.
-    let mut result = String::new();
+// The Markdown parser decodes entities once more. Protect existing ampersands
+// and encode the pipe in a standalone face so it can't become a cell boundary.
+fn protect_markdown(text: &str) -> Cow<'_, str> {
+    if !text.contains('&') && !text.contains(":|") {
+        return Cow::Borrowed(text);
+    }
+    let mut result = String::with_capacity(text.len());
     let mut copied = 0;
-    for (pos, _) in text.match_indices(":|") {
-        if text[..pos]
-            .chars()
-            .next_back()
-            .is_some_and(|c| !c.is_whitespace())
-            || text[pos + 2..]
-                .chars()
-                .next()
-                .is_some_and(|c| !c.is_whitespace())
-        {
-            result.push_str(&text[copied..pos]);
-            result.push_str(": |");
-            copied = pos + 2;
+    for (pos, c) in text.char_indices() {
+        match c {
+            '&' => {
+                result.push_str(&text[copied..pos]);
+                result.push_str("&amp;");
+                copied = pos + 1;
+            }
+            ':' if text[pos..].starts_with(":|") => {
+                let before = text[..pos].chars().next_back();
+                let after = text[pos + 2..].chars().next();
+                result.push_str(&text[copied..pos]);
+                if before.is_some_and(|c| !c.is_whitespace())
+                    || after.is_some_and(|c| !c.is_whitespace())
+                {
+                    // Spaces before cell boundaries are valid in alignment rows.
+                    result.push_str(": |");
+                } else {
+                    result.push_str(":&#124;");
+                }
+                copied = pos + 2;
+            }
+            _ => {}
         }
     }
-    if copied == 0 {
-        return text;
-    }
     result.push_str(&text[copied..]);
-    result
+    Cow::Owned(result)
 }
 
 // A regex that finds nothing borrows the input. Keep the existing allocation
@@ -362,9 +421,6 @@ pub(crate) fn to_plain_text(input: impl Into<String>, options: FilterOptions) ->
                 replace_if_changed(&mut text, expand_multiplication);
             }
             text.retain(|c| c != '*');
-        }
-        if text.contains(":|") {
-            text = clean_pipe_text(text);
         }
     }
     dictionary::apply(&mut text, options);
@@ -481,6 +537,23 @@ mod tests {
     }
 
     #[test]
+    fn wider_table_rows_never_lose_the_last_cells_or_inline_code() {
+        for (row, expected) in [
+            ("| one | two | **three** |", "one, two, three"),
+            ("| `x || y` | fallback |", "x || y, fallback"),
+            ("| a \\| b | 2 | 3 |", "a | b, 2, 3"),
+            ("| A | :| | B |", "A, :|, B"),
+            ("one | two | three | four", "one, two, three, four"),
+        ] {
+            let markdown = format!("Before\n\n| A | B |\n|---|---:|\n{row}\n| 4 | 5 |\n\nAfter");
+            assert_eq!(
+                to_plain_text(&markdown),
+                format!("Before\n\nA, B\n{expected}\n4, 5\n\nAfter")
+            );
+        }
+    }
+
+    #[test]
     fn only_standalone_straight_faces_reach_the_voice_with_cleanup() {
         for input in [
             ":|",
@@ -495,6 +568,13 @@ mod tests {
             assert_eq!(to_plain_text(input), input);
         }
         assert_eq!(to_plain_text("Name:|value"), "Name: |value");
+        assert_eq!(
+            to_plain_text(
+                "| Who | Face | Cost |\n|---|---:|---:|\n| Me | :| | 5 |\n| You | :\\| | 2 |"
+            ),
+            "Who, Face, Cost\nMe, :|, 5\nYou, :|, 2"
+        );
+        assert_eq!(to_plain_text("a :| :| b &amp; c"), "a :| :| b & c");
         assert_eq!(to_plain_text("x:| :|y"), "x: | : |y");
         assert_eq!(super::to_plain_text("x:|y", FilterOptions::NONE), "x:|y");
     }
