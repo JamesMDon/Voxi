@@ -12,6 +12,7 @@ Lightweight Windows text-to-speech tray app using SAPI, with an optional private
 - Adjustable speech speed
 - Built-in pronunciation dictionary for URLs, acronyms, emojis
 - Read Markdown content & link labels without formatting noise
+- Read tables by row with a pause between cells, skipping Markdown alignment marks
 - Decode HTML entities & expand numeric multiplication and common math symbols
 - Preserve punctuation & following text when shortening URLs
 - Text filters: All, None or per-category control from the tray menu
@@ -31,8 +32,9 @@ Lightweight Windows text-to-speech tray app using SAPI, with an optional private
 Voxi hotkeys do not open the foreground app's menu bar when Alt is released.
 Bare Alt still works normally.
 
-The menu shows Read while idle & Stop while speaking, including live updates
-while open. Read uses a speech bubble & Stop uses a stop square. Selecting Stop
+Hover over the tray icon to check the current voice, speed & playback state.
+The menu puts shortcuts on the right. Read/Stop, Speed & Voice update while
+the menu is open. Read uses a speech bubble & Stop uses a stop square. Selecting Stop
 never starts another reading. The voice menu shows Eva or Guy; changes announce
 only the voice's first name: Eva or Guy.
 
@@ -47,13 +49,16 @@ embedded engine ignores XML silence tags. This is an app-side workaround;
 whether it resolves Bluetooth clipping depends on the audio device & driver.
 During the silent tail, the tray icon is idle. `Alt+1` starts the next reading
 immediately & `Alt+2` announces the new speed, replacing the remaining silence.
+Voxi stops polling SAPI when the queue finishes or you stop playback.
 
 ## Text filters
 
 Right-click the tray icon & open `Filters` to toggle categories or choose a preset:
 
 - `Cleanup` shortens links, reads Markdown without formatting, decodes HTML entities &
-  drops copied UI prompts that sit on their own line.
+  drops copied UI prompts that sit on their own line. It skips table dividers such as
+  `|---|---:|` even if you copied only part of a table. A standalone `:|` still
+  reaches the voice as an emoticon.
 - `Pronunciation` fixes names & reads math symbols such as `!=`, `≤` & `2*3`.
 - `Acronyms` expands shorthand such as AFAIK & a standalone uppercase FR.
 - `Emoji` reads common emoji as words.

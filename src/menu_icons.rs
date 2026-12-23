@@ -43,13 +43,8 @@ pub(crate) struct MenuIcons {
 }
 
 impl MenuIcons {
-    /// Items are addressed by command ID; a submenu has none, so the filter icon uses its position.
-    pub(crate) unsafe fn install(
-        menu: HMENU,
-        item_ids: [usize; 4],
-        filter_position: Option<u32>,
-    ) -> Result<Self> {
-        let icons = Self {
+    pub(crate) unsafe fn new() -> Result<Self> {
+        Ok(Self {
             bitmaps: [
                 create_bitmap(IconKind::Read)?,
                 create_bitmap(IconKind::Speed)?,
@@ -58,12 +53,26 @@ impl MenuIcons {
             ],
             stop: create_bitmap(IconKind::Stop)?,
             filter: create_bitmap(IconKind::Filter)?,
-        };
+        })
+    }
 
+    /// Items are addressed by command ID; a submenu has none, so the filter icon uses its position.
+    pub(crate) unsafe fn install(
+        &self,
+        menu: HMENU,
+        item_ids: [usize; 4],
+        filter_position: u32,
+        stopping: bool,
+    ) -> Result<()> {
         let by_id = item_ids.into_iter().map(|id| (id as u32, false));
-        let by_position = filter_position.map(|position| (position, true));
-        let bitmaps = icons.bitmaps.iter().chain(std::iter::once(&icons.filter));
-        for ((item, is_position), bitmap) in by_id.chain(by_position).zip(bitmaps) {
+        let bitmaps = [
+            self.read_bitmap(stopping),
+            self.bitmaps[1].0,
+            self.bitmaps[2].0,
+            self.bitmaps[3].0,
+            self.filter.0,
+        ];
+        for ((item, is_position), bitmap) in by_id.chain([(filter_position, true)]).zip(bitmaps) {
             SetMenuItemInfoW(
                 menu,
                 item,
@@ -71,13 +80,13 @@ impl MenuIcons {
                 &MENUITEMINFOW {
                     cbSize: size_of::<MENUITEMINFOW>() as u32,
                     fMask: MIIM_BITMAP,
-                    hbmpItem: bitmap.0,
+                    hbmpItem: bitmap,
                     ..Default::default()
                 },
             )?;
         }
 
-        Ok(icons)
+        Ok(())
     }
 
     pub(crate) fn read_bitmap(&self, stopping: bool) -> HBITMAP {
